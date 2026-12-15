@@ -1,0 +1,37 @@
+{
+	"name": "obsidian-selection-assistant",
+	"version": "1.0.0",
+	"type": "module",
+	"private": true,
+	"license": "MIT",
+	"author": "lambda9527-a11y",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/lambda9527-a11y/obsidian-selection-assistant.git"
+	},
+	"homepage": "https://github.com/lambda9527-a11y/obsidian-selection-assistant#readme",
+	"bugs": "https://github.com/lambda9527-a11y/obsidian-selection-assistant/issues",
+	"description": "Global Windows floating selection toolbar for Obsidian: streaming AI translation with input replacement, summary, prompt optimization, offline CPU neural TTS, and smart/long screenshots.",
+	"keywords": [
+		"obsidian",
+		"obsidian-plugin",
+		"translation",
+		"tts",
+		"sherpa-onnx",
+		"screenshot",
+		"windows"
+	],
+	"scripts": {
+		"typecheck": "tsc --noEmit --noUnusedLocals --noUnusedParameters",
+		"build:helper": "node scripts/build-helper.mjs",
+		"build:plugin": "tsc --noEmit && node esbuild.config.mjs",
+		"build": "npm run build:helper && npm run build:plugin",
+		"test": "node --test --experimental-strip-types test/*.test.ts"
+	},
+	"devDependencies": {
+		"@types/node": "^26.6.11",
+		"esbuild": "^0.28.2",
+		"obsidian": "^1.16.0",
+		"typescript": "^7.0.2"
+	}
+}

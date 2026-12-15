@@ -1,0 +1,1912 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+
+namespace SelectionHelper
+{
+    internal sealed class HelperHost : ApplicationContext
+    {
+        private readonly int _parentPid;
+        private readonly uint _obsidianPid;
+        private readonly HelperConfig _config = new HelperConfig();
+        private readonly SelectionEngine _engine = new SelectionEngine();
+        private readonly TtsEngine _tts = new TtsEngine();
+        private readonly ActionPillForm _pill;
+        private readonly ResultCardForm _card;
+        private readonly JavaScriptSerializer _json = new JavaScriptSerializer();
+        private readonly object _stdoutLock = new object();
+        private readonly object _probeLock = new object();
+        private readonly Dictionary<string, PendingObsidianProbe> _pendingObsidianProbes = new Dictionary<string, PendingObsidianProbe>();
+        private readonly Dictionary<string, PendingContentRectProbe> _pendingContentRectProbes = new Dictionary<string, PendingContentRectProbe>();
+        private readonly Dictionary<string, PendingObsidianRegionsProbe> _pendingRegionsProbes = new Dictionary<string, PendingObsidianRegionsProbe>();
+
+        private readonly SynchronizationContext _uiCtx;
+        private readonly System.Windows.Forms.Timer _watchdogTimer;
+        private readonly System.Windows.Forms.Timer _gestureTimer;
+        private readonly System.Windows.Forms.Timer _focusMonitorTimer;
+
+        private IntPtr _mouseHook = IntPtr.Zero;
+        private IntPtr _kbdHook = IntPtr.Zero;
+        private NativeMethods.LowLevelProc _mouseProc;
+        private NativeMethods.LowLevelProc _kbdProc;
+
+        // Lightweight mouse gesture state (updated on hook thread, consumed on UI thread).
+        private bool _lButtonDown;
+        private Point _downPoint;
+        private uint _downTick;
+        private bool _downWasIBeam;
+        private bool _downInOwnOverlay;
+        private IntPtr _downFgHwnd = IntPtr.Zero;
+        private Rectangle _downFgRect = Rectangle.Empty;
+        private uint _lastUpTick;
+        private Point _lastUpPoint;
+        private int _clickCount;
+        private bool _swallowingAltRightClick;
+        private uint _lastHotkeyTick;
+        private volatile bool _fgBlacklistedOrLocked;
+        private IntPtr _lastCheckedFgHwnd = IntPtr.Zero;
+        private uint _cancelFocusGraceUntilTick;
+        private int _folderPickerInFlight;
+        private string _copyInFlightToken = "";
+        private string _draggedCardToken = "";
+        private Rectangle _draggedCardAnchor = Rectangle.Empty;
+
+        private PendingGesture _queuedGesture;
+        private IntPtr _overlaySourceHwnd = IntPtr.Zero;
+        private bool _previewMode;
+        private bool _hotkeyPaused;
+        private bool _captureActive;
+        private CaptureOverlayForm _captureOverlay;
+        private FrozenDesktopSnapshot _activeSnapshot;
+        private PillRestoreSnapshot _preCapturePillSnapshot;
+        private bool _shuttingDown;
+
+        private sealed class PendingContentRectProbe
+        {
+            public ManualResetEventSlim Done = new ManualResetEventSlim(false);
+            public bool Ok;
+            public int ClientX;
+            public int ClientY;
+            public int Width;
+            public int Height;
+        }
+
+        private sealed class PendingObsidianRegionsProbe
+        {
+            public ManualResetEventSlim Done = new ManualResetEventSlim(false);
+            public List<Rectangle> ClientRegions = new List<Rectangle>();
+        }
+
+        private sealed class PendingGesture
+        {
+            public Point DownPt;
+            public Point UpPt;
+            public bool HadIBeam;
+            public bool WindowMovedOrResized;
+            public IntPtr DownFgHwnd;
+            public Rectangle DownFgRect;
+            public string Trigger; // drag | dblclick
+        }
+
+        private sealed class PendingObsidianProbe
+        {
+            public string ProbeId;
+            public IntPtr Hwnd;
+            public uint Pid;
+            public string Trigger;
+            public Point UpPt;
+            public DateTime CreatedUtc;
+        }
+
+        public HelperHost(int parentPid, uint obsidianPid)
+        {
+            _parentPid = parentPid;
+            _obsidianPid = obsidianPid;
+            _json.MaxJsonLength = 16 * 1024 * 1024;
+
+            // Create hidden dummy control to establish WindowsFormsSynchronizationContext cleanly.
+            _pill = new ActionPillForm(_config.Theme);
+            _card = new ResultCardForm(_config.Theme);
+            _card.SetLanguages(_config.Languages);
+            // Force handle creation on STA thread.
+            HelperUtils.ForceHandleCreated(_pill);
+            HelperUtils.ForceHandleCreated(_card);
+            _uiCtx = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
+
+            WireOverlayEvents();
+            _tts.StateChanged += OnTtsStateChanged;
+            _tts.SherpaStatusChanged += OnSherpaStatusChanged;
+
+            _gestureTimer = new System.Windows.Forms.Timer();
+            _gestureTimer.Tick += OnGestureTimerTick;
+
+            _focusMonitorTimer = new System.Windows.Forms.Timer();
+            _focusMonitorTimer.Interval = 220;
+            _focusMonitorTimer.Tick += OnFocusMonitorTick;
+            _focusMonitorTimer.Start();
+
+            _watchdogTimer = new System.Windows.Forms.Timer();
+            _watchdogTimer.Interval = 1500;
+            _watchdogTimer.Tick += OnWatchdogTick;
+            _watchdogTimer.Start();
+
+            InstallHooks();
+            StartStdinReader();
+            EmitReady();
+        }
+
+        private void WireOverlayEvents()
+        {
+            _pill.TranslateClicked += delegate(string tokenId)
+            {
+                HandlePillAction(tokenId, "translate");
+            };
+            _pill.SummaryClicked += delegate(string tokenId)
+            {
+                HandlePillAction(tokenId, "summary");
+            };
+            _pill.OptimizePromptClicked += delegate(string tokenId)
+            {
+                HandlePillAction(tokenId, "optimize_prompt");
+            };
+            _pill.SpeakClicked += delegate(string tokenId)
+            {
+                HandlePillAction(tokenId, "speak");
+            };
+            _pill.StopSpeakClicked += delegate
+            {
+                _tts.Stop();
+            };
+            _pill.CopyClicked += delegate(string tokenId)
+            {
+                HandlePillAction(tokenId, "copy");
+            };
+            _pill.ScreenshotClicked += delegate(string tokenId)
+            {
+                StartScreenshotCapture();
+            };
+            _pill.CopyAutoClosed += delegate
+            {
+                if (!_card.Visible && !_captureActive)
+                {
+                    _overlaySourceHwnd = IntPtr.Zero;
+                }
+            };
+
+            _card.RetranslateRequested += delegate(string tokenId, string targetCode)
+            {
+                Dictionary<string, object> msg = new Dictionary<string, object>();
+                msg["type"] = "retranslate_requested";
+                msg["token"] = tokenId;
+                msg["targetLanguage"] = targetCode;
+                Emit(msg);
+            };
+            _card.ReplaceRequested += delegate(string tokenId, string text)
+            {
+                HandleReplaceRequest(tokenId, text);
+            };
+            _card.SpeakSourceRequested += delegate(string text)
+            {
+                _tts.Speak(text, _config.TtsVoice, _config.TtsRate, _config.TtsVolume, "source");
+            };
+            _card.SpeakTranslationRequested += delegate(string text)
+            {
+                _tts.Speak(text, _config.TtsVoice, _config.TtsRate, _config.TtsVolume, "translation");
+            };
+            _card.StopSpeakRequested += delegate
+            {
+                _tts.Stop();
+            };
+            _card.CloseRequested += delegate(string tokenId)
+            {
+                _previewMode = false;
+                if (_pill.Visible && string.Equals(_pill.ActiveTokenId, "preview", StringComparison.Ordinal))
+                {
+                    _pill.Hide();
+                }
+                _tts.Stop();
+                _engine.InvalidateActiveToken();
+                _overlaySourceHwnd = IntPtr.Zero;
+                if (!string.Equals(tokenId, "preview", StringComparison.Ordinal))
+                {
+                    EmitCancelTranslation(tokenId, null);
+                }
+            };
+            _card.FontScaleChanged += delegate(int nextFontScale)
+            {
+                _config.TranslationFontScale = ScaleBounds.ClampFont(nextFontScale);
+                PositionPreviewPillRelativeToCard();
+                Dictionary<string, object> msg = new Dictionary<string, object>();
+                msg["type"] = "ui_prefs_changed";
+                msg["translationFontScale"] = _config.TranslationFontScale;
+                Emit(msg);
+            };
+        }
+
+        private void InstallHooks()
+        {
+            _mouseProc = LowLevelMouseCallback;
+            _kbdProc = LowLevelKeyboardCallback;
+            IntPtr hMod = NativeMethods.GetModuleHandle(null);
+            _mouseHook = NativeMethods.SetWindowsHookEx(NativeMethods.WH_MOUSE_LL, _mouseProc, hMod, 0);
+            _kbdHook = NativeMethods.SetWindowsHookEx(NativeMethods.WH_KEYBOARD_LL, _kbdProc, hMod, 0);
+        }
+
+        private bool IsOwnOverlayPoint(Point pt)
+        {
+            if (_pill.Visible && _pill.Bounds.Contains(pt)) return true;
+            if (_card.Visible && _card.Bounds.Contains(pt)) return true;
+            if (_card.IsPointInSpeakMenu(pt)) return true;
+            NativeMethods.POINT npt = new NativeMethods.POINT { X = pt.X, Y = pt.Y };
+            IntPtr hit = NativeMethods.WindowFromPoint(npt);
+            if (hit == IntPtr.Zero) return false;
+            IntPtr root = NativeMethods.GetAncestor(hit, NativeMethods.GA_ROOT);
+            IntPtr menuHwnd = _card.SpeakMenuHandle;
+            return root == _pill.Handle || root == _card.Handle || (menuHwnd != IntPtr.Zero && (root == menuHwnd || hit == menuHwnd)) ||
+                   hit == _pill.Handle || hit == _card.Handle;
+        }
+
+        private IntPtr LowLevelMouseCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && !_shuttingDown)
+            {
+                int msg = wParam.ToInt32();
+
+                // Always unwind paired Alt+Right-Click suppression on WM_RBUTTONUP even if capture started mid-click.
+                if (msg == NativeMethods.WM_RBUTTONUP && _swallowingAltRightClick)
+                {
+                    _swallowingAltRightClick = false;
+                    return new IntPtr(1);
+                }
+
+                if (_captureActive)
+                {
+                    return NativeMethods.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+                }
+
+                // Paired interception for Alt + Right-Click to open compact screenshot toolbar over videos without triggering player menus.
+                if (msg == NativeMethods.WM_RBUTTONDOWN && _config.Enabled && _config.AltRightClickToolbarEnabled && !_previewMode && !_fgBlacklistedOrLocked)
+                {
+                    bool altDown = NativeMethods.IsKeyDown(NativeMethods.VK_MENU);
+                    bool ctrlDown = NativeMethods.IsKeyDown(NativeMethods.VK_CONTROL);
+                    bool shiftDown = NativeMethods.IsKeyDown(NativeMethods.VK_SHIFT);
+                    bool winDown = NativeMethods.IsKeyDown(NativeMethods.VK_LWIN) || NativeMethods.IsKeyDown(NativeMethods.VK_RWIN);
+                    if (altDown && !ctrlDown && !shiftDown && !winDown)
+                    {
+                        NativeMethods.MSLLHOOKSTRUCT hsAlt = (NativeMethods.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(NativeMethods.MSLLHOOKSTRUCT));
+                        Point ptAlt = new Point(hsAlt.pt.X, hsAlt.pt.Y);
+                        _swallowingAltRightClick = true;
+                        NativeMethods.SuppressAltMenuActivation();
+                        _uiCtx.Post(delegate { ShowContextlessToolbarAt(ptAlt, "alt_right_click"); }, null);
+                        return new IntPtr(1);
+                    }
+                }
+
+                if (msg == NativeMethods.WM_LBUTTONDOWN ||
+                    msg == NativeMethods.WM_LBUTTONUP ||
+                    msg == NativeMethods.WM_RBUTTONDOWN ||
+                    msg == NativeMethods.WM_MBUTTONDOWN ||
+                    msg == NativeMethods.WM_MOUSEWHEEL ||
+                    msg == NativeMethods.WM_MOUSEHWHEEL)
+                {
+                    NativeMethods.MSLLHOOKSTRUCT hs = (NativeMethods.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(NativeMethods.MSLLHOOKSTRUCT));
+                    Point pt = new Point(hs.pt.X, hs.pt.Y);
+                    uint now = unchecked((uint)Environment.TickCount);
+                    bool isIBeam = (msg == NativeMethods.WM_LBUTTONDOWN || msg == NativeMethods.WM_LBUTTONUP) && NativeMethods.IsIBeamCursor();
+                    _uiCtx.Post(delegate { HandleMouseEventOnUi(msg, pt, now, isIBeam); }, null);
+                }
+            }
+            return NativeMethods.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+        }
+
+        private IntPtr LowLevelKeyboardCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && !_shuttingDown)
+            {
+                int msg = wParam.ToInt32();
+                if (msg == NativeMethods.WM_KEYDOWN || msg == NativeMethods.WM_SYSKEYDOWN)
+                {
+                    NativeMethods.KBDLLHOOKSTRUCT ks = (NativeMethods.KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(NativeMethods.KBDLLHOOKSTRUCT));
+
+                    if (_captureActive)
+                    {
+                        if (ks.vkCode == NativeMethods.VK_ESCAPE || ks.vkCode == NativeMethods.VK_RETURN)
+                        {
+                            uint vk = ks.vkCode;
+                            _uiCtx.Post(delegate
+                            {
+                                if (_captureOverlay != null && !_captureOverlay.IsDisposed)
+                                {
+                                    _captureOverlay.HandleExternalKey(vk);
+                                }
+                            }, null);
+                            return new IntPtr(1);
+                        }
+                        return NativeMethods.CallNextHookEx(_kbdHook, nCode, wParam, lParam);
+                    }
+
+                    if (ks.vkCode == NativeMethods.VK_ESCAPE)
+                    {
+                        _uiCtx.Post(delegate { DismissAll("esc-key"); }, null);
+                    }
+                    else if (_config.Enabled && !_hotkeyPaused && !_previewMode && !_fgBlacklistedOrLocked && _config.ScreenshotHotkeyVk > 0 &&
+                             ks.vkCode == (uint)_config.ScreenshotHotkeyVk)
+                    {
+                        bool ctrl = NativeMethods.IsKeyDown(NativeMethods.VK_CONTROL);
+                        bool alt = NativeMethods.IsKeyDown(NativeMethods.VK_MENU);
+                        bool shift = NativeMethods.IsKeyDown(NativeMethods.VK_SHIFT);
+                        bool win = NativeMethods.IsKeyDown(NativeMethods.VK_LWIN) || NativeMethods.IsKeyDown(NativeMethods.VK_RWIN);
+                        if (ctrl == _config.ScreenshotHotkeyCtrl &&
+                            alt == _config.ScreenshotHotkeyAlt &&
+                            shift == _config.ScreenshotHotkeyShift &&
+                            win == _config.ScreenshotHotkeyWin)
+                        {
+                            uint now = unchecked((uint)Environment.TickCount);
+                            if (unchecked(now - _lastHotkeyTick) >= 280u)
+                            {
+                                _lastHotkeyTick = now;
+                                _uiCtx.Post(delegate { HandleGlobalScreenshotHotkey(); }, null);
+                            }
+                            return new IntPtr(1);
+                        }
+                    }
+                }
+            }
+            return NativeMethods.CallNextHookEx(_kbdHook, nCode, wParam, lParam);
+        }
+
+        private void HandleMouseEventOnUi(int msg, Point pt, uint now, bool isIBeam)
+        {
+            if (_shuttingDown) return;
+
+            if (msg == NativeMethods.WM_RBUTTONDOWN || msg == NativeMethods.WM_MBUTTONDOWN)
+            {
+                if (!IsOwnOverlayPoint(pt))
+                {
+                    _gestureTimer.Stop();
+                    DismissAll("outside-click");
+                }
+                return;
+            }
+
+            if (msg == NativeMethods.WM_MOUSEWHEEL || msg == NativeMethods.WM_MOUSEHWHEEL)
+            {
+                if (_pill.IsDragging) return;
+                if (_card.Visible && !IsOwnOverlayPoint(pt))
+                {
+                    _card.CloseSpeakMenu();
+                }
+                if (!_previewMode && _pill.Visible && !IsOwnOverlayPoint(pt))
+                {
+                    _pill.Hide();
+                    _engine.InvalidateActiveToken();
+                }
+                return;
+            }
+
+            if (msg == NativeMethods.WM_LBUTTONDOWN)
+            {
+                _downInOwnOverlay = IsOwnOverlayPoint(pt);
+                if (_downInOwnOverlay)
+                {
+                    _lButtonDown = false;
+                    return;
+                }
+
+                // Cancel any pending debounce from an earlier click (e.g. turning a double-click into a triple-click).
+                _gestureTimer.Stop();
+
+                // Clicking outside dismisses existing overlays (except during Settings live-preview so sliders can resize live).
+                if (!_previewMode && (_pill.Visible || _card.Visible))
+                {
+                    DismissAll("outside-click");
+                }
+
+                _lButtonDown = true;
+                _downPoint = pt;
+                _downTick = now;
+                _downWasIBeam = isIBeam;
+                _downFgHwnd = NativeMethods.GetForegroundWindow();
+                if (!NativeMethods.TryGetWindowRect(_downFgHwnd, out _downFgRect))
+                {
+                    _downFgRect = Rectangle.Empty;
+                }
+
+                uint dblTime = NativeMethods.GetDoubleClickTime();
+                if (dblTime < 200 || dblTime > 1200) dblTime = 500;
+                int dblDx = Math.Max(8, NativeMethods.GetSystemMetrics(NativeMethods.SM_CXDOUBLECLK) * 2);
+                int dblDy = Math.Max(8, NativeMethods.GetSystemMetrics(NativeMethods.SM_CYDOUBLECLK) * 2);
+
+                uint sinceLastUp = unchecked(now - _lastUpTick);
+                if (sinceLastUp <= dblTime &&
+                    Math.Abs(pt.X - _lastUpPoint.X) <= dblDx &&
+                    Math.Abs(pt.Y - _lastUpPoint.Y) <= dblDy)
+                {
+                    _clickCount++;
+                }
+                else
+                {
+                    _clickCount = 1;
+                }
+                return;
+            }
+
+            if (msg == NativeMethods.WM_LBUTTONUP)
+            {
+                if (_downInOwnOverlay || !_lButtonDown)
+                {
+                    _downInOwnOverlay = false;
+                    _lButtonDown = false;
+                    return;
+                }
+                _lButtonDown = false;
+                _lastUpTick = now;
+                _lastUpPoint = pt;
+
+                if (!_config.Enabled || _previewMode) return;
+
+                int dx = pt.X - _downPoint.X;
+                int dy = pt.Y - _downPoint.Y;
+                double dist = Math.Sqrt((double)(dx * dx + dy * dy));
+                uint heldMs = unchecked(now - _downTick);
+                bool hadIBeam = _downWasIBeam || isIBeam;
+
+                bool windowMoved = false;
+                IntPtr upFg = NativeMethods.GetForegroundWindow();
+                Rectangle upRect;
+                if (_downFgHwnd != IntPtr.Zero && upFg == _downFgHwnd && !_downFgRect.IsEmpty && NativeMethods.TryGetWindowRect(upFg, out upRect))
+                {
+                    windowMoved = !upRect.Equals(_downFgRect);
+                }
+
+                if (dist >= 8.0 && heldMs >= 35u)
+                {
+                    if (!_config.DragEnabled) return;
+                    _clickCount = 0;
+                    ScheduleGestureProbe(_downPoint, pt, hadIBeam, windowMoved, "drag", 70);
+                }
+                else if (_clickCount >= 2 && dist < 8.0)
+                {
+                    if (!_config.DblClickEnabled) return;
+                    // Short debounce allows target app to finish word selection and coalesces triple-clicks cleanly.
+                    ScheduleGestureProbe(_downPoint, pt, hadIBeam, windowMoved, "dblclick", 125);
+                }
+            }
+        }
+
+        private void ScheduleGestureProbe(Point downPt, Point upPt, bool hadIBeam, bool windowMovedOrResized, string trigger, int delayMs)
+        {
+            PendingGesture g = new PendingGesture();
+            g.DownPt = downPt;
+            g.UpPt = upPt;
+            g.HadIBeam = hadIBeam;
+            g.WindowMovedOrResized = windowMovedOrResized;
+            g.DownFgHwnd = _downFgHwnd;
+            g.DownFgRect = _downFgRect;
+            g.Trigger = trigger;
+            _queuedGesture = g;
+            _gestureTimer.Stop();
+            _gestureTimer.Interval = delayMs;
+            _gestureTimer.Start();
+        }
+
+        private void OnGestureTimerTick(object sender, EventArgs e)
+        {
+            _gestureTimer.Stop();
+            PendingGesture g = _queuedGesture;
+            _queuedGesture = null;
+            if (g == null || !_config.Enabled || _previewMode || _shuttingDown) return;
+
+            IntPtr fgHwnd = NativeMethods.GetForegroundWindow();
+            if (fgHwnd == IntPtr.Zero || fgHwnd == _pill.Handle || fgHwnd == _card.Handle) return;
+            uint fgPid;
+            string procName = NativeMethods.GetProcessNameForWindow(fgHwnd, out fgPid);
+
+            // If selection happened inside Obsidian itself, ask the Obsidian plugin directly for exact native selection & editability!
+            if (HelperUtils.IsObsidianProcess(fgPid, _obsidianPid, procName))
+            {
+                if (NativeMethods.IsWorkstationLocked())
+                {
+                    EmitDiagnostic("rejected", "workstation-locked", procName, g.Trigger, "obsidian", "unknown");
+                    return;
+                }
+                if (SelectionEngine.IsBlacklisted(_config, procName))
+                {
+                    EmitDiagnostic("rejected", "rejected:blacklist", procName, g.Trigger, "obsidian", "unknown");
+                    return;
+                }
+                string probeId = Guid.NewGuid().ToString("N");
+                PendingObsidianProbe pending = new PendingObsidianProbe();
+                pending.ProbeId = probeId;
+                pending.Hwnd = fgHwnd;
+                pending.Pid = fgPid;
+                pending.Trigger = g.Trigger;
+                pending.UpPt = g.UpPt;
+                pending.CreatedUtc = DateTime.UtcNow;
+                lock (_probeLock)
+                {
+                    _pendingObsidianProbes[probeId] = pending;
+                }
+                Dictionary<string, object> msg = new Dictionary<string, object>();
+                msg["type"] = "obsidian_probe";
+                msg["probeId"] = probeId;
+                msg["trigger"] = g.Trigger;
+                msg["x"] = g.UpPt.X;
+                msg["y"] = g.UpPt.Y;
+                msg["hwnd"] = FormatHwnd(fgHwnd);
+                Emit(msg);
+                return;
+            }
+
+            bool movedOrResized = g.WindowMovedOrResized;
+            Rectangle curFgRect;
+            if (!movedOrResized && g.DownFgHwnd == fgHwnd && !g.DownFgRect.IsEmpty && NativeMethods.TryGetWindowRect(fgHwnd, out curFgRect))
+            {
+                movedOrResized = !curFgRect.Equals(g.DownFgRect);
+            }
+
+            // Probe external app off the UI thread so slow UIA trees never freeze UI responsiveness.
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                ProbeOutcome outcome = _engine.ProbeOffer(_config, fgHwnd, fgPid, procName, g.DownPt, g.UpPt, g.HadIBeam, movedOrResized, g.Trigger);
+                _uiCtx.Post(delegate
+                {
+                    if (_shuttingDown || !_config.Enabled) return;
+                    if (!outcome.Offered)
+                    {
+                        EmitDiagnostic("rejected", outcome.Reason, outcome.ProcessName, g.Trigger, outcome.Strategy, outcome.Editability);
+                        return;
+                    }
+                    // Verify foreground hasn't changed while probing.
+                    if (NativeMethods.GetForegroundWindow() != outcome.Hwnd)
+                    {
+                        EmitDiagnostic("rejected", "source-changed-during-probe", outcome.ProcessName, g.Trigger, outcome.Strategy, outcome.Editability);
+                        return;
+                    }
+                    PresentOffer(outcome, g.Trigger, false, g.DownPt, g.UpPt);
+                }, null);
+            });
+        }
+
+        private void PresentOffer(ProbeOutcome outcome, string trigger, bool isObsidian, Point downPt, Point upPt)
+        {
+            SelectionToken tok = _engine.IssueToken(outcome, trigger, isObsidian, downPt, upPt);
+            _overlaySourceHwnd = tok.Hwnd;
+            _pill.ShowForOffer(tok.TokenId, tok.AnchorRect);
+            EmitOffer(tok);
+            EmitDiagnostic("offer", "offered", tok.ProcessName, tok.Trigger, tok.Strategy, tok.Editability);
+        }
+
+        private Rectangle ResolveCardAnchor(string tokenId, Rectangle fallbackRect)
+        {
+            if (string.Equals(_draggedCardToken, tokenId, StringComparison.Ordinal) && !_draggedCardAnchor.IsEmpty)
+            {
+                return _draggedCardAnchor;
+            }
+            return fallbackRect;
+        }
+
+        private void DismissPillAndTokenIfNoCard()
+        {
+            _pill.Hide();
+            _engine.InvalidateActiveToken();
+            if (!_card.Visible) _overlaySourceHwnd = IntPtr.Zero;
+        }
+
+        private void CompleteCopyAction(string text, string processName, string trigger, string strategy, string editability)
+        {
+            // Show brief "✓ 已复制" toast feedback on the Copy button, then auto-close Floating Toolbar.
+            if (ClipboardGuard.SetUnicodeText(text, false))
+            {
+                _engine.InvalidateActiveToken();
+                _pill.ShowCopiedFeedbackAndAutoClose(500);
+                EmitDiagnostic("copy", "ok", processName, trigger, strategy, editability);
+            }
+            else
+            {
+                EmitDiagnostic("copy", "clipboard-busy", processName, trigger, strategy, editability);
+            }
+        }
+
+        private void HandleObsidianProbeResult(Dictionary<string, object> cmd)
+        {
+            string probeId = HelperUtils.GetString(cmd, "probeId", "");
+            PendingObsidianProbe pending = null;
+            lock (_probeLock)
+            {
+                if (_pendingObsidianProbes.TryGetValue(probeId, out pending))
+                {
+                    _pendingObsidianProbes.Remove(probeId);
+                }
+            }
+            if (pending == null) return;
+            if ((DateTime.UtcNow - pending.CreatedUtc).TotalSeconds > 2) return;
+
+            bool isPassword = HelperUtils.GetBool(cmd, "isPassword", false);
+            if (isPassword)
+            {
+                EmitDiagnostic("rejected", "rejected:password", "obsidian", pending.Trigger, "obsidian", "readonly");
+                return;
+            }
+
+            bool hasSelection = HelperUtils.GetBool(cmd, "hasSelection", false);
+            if (!hasSelection)
+            {
+                EmitDiagnostic("rejected", "rejected:no-selection", "obsidian", pending.Trigger, "obsidian", "unknown");
+                return;
+            }
+
+            if (NativeMethods.GetForegroundWindow() != pending.Hwnd)
+            {
+                EmitDiagnostic("rejected", "source-changed-during-probe", "obsidian", pending.Trigger, "obsidian", "unknown");
+                return;
+            }
+
+            bool isEditable = HelperUtils.GetBool(cmd, "isEditable", false);
+            ProbeOutcome outcome = new ProbeOutcome();
+            outcome.Offered = true;
+            outcome.Reason = "offered";
+            outcome.Hwnd = pending.Hwnd;
+            outcome.Pid = pending.Pid;
+            outcome.ProcessName = "obsidian";
+            outcome.Strategy = "obsidian";
+            outcome.Editability = isEditable ? "editable" : "readonly";
+            outcome.AnchorRect = new Rectangle(pending.UpPt.X, pending.UpPt.Y, 4, 20);
+
+            PresentOffer(outcome, pending.Trigger, true, pending.UpPt, pending.UpPt);
+        }
+
+        private void HandlePillAction(string tokenId, string action)
+        {
+            if (string.Equals(tokenId, "preview", StringComparison.Ordinal))
+            {
+                return;
+            }
+            SelectionToken snap = _engine.GetActiveTokenSnapshot();
+            if (snap == null || !string.Equals(snap.TokenId, tokenId, StringComparison.Ordinal))
+            {
+                _pill.Hide();
+                EmitDiagnostic("rejected", "token-stale", "", "none", "none", "unknown");
+                return;
+            }
+
+            if (string.Equals(action, "copy", StringComparison.Ordinal))
+            {
+                if (string.Equals(_copyInFlightToken, tokenId, StringComparison.Ordinal))
+                {
+                    return;
+                }
+                _copyInFlightToken = tokenId;
+            }
+
+            bool isCardAction = string.Equals(action, "translate", StringComparison.Ordinal) ||
+                                string.Equals(action, "summary", StringComparison.Ordinal) ||
+                                string.Equals(action, "optimize_prompt", StringComparison.Ordinal);
+
+            if (isCardAction)
+            {
+                if (_pill.Visible && _pill.HasUserMoved)
+                {
+                    _draggedCardToken = tokenId;
+                    _draggedCardAnchor = new Rectangle(_pill.Location.X, _pill.Location.Y, _pill.Width, _pill.Height);
+                }
+                else
+                {
+                    _draggedCardToken = "";
+                    _draggedCardAnchor = Rectangle.Empty;
+                }
+            }
+
+            if (snap.IsObsidian)
+            {
+                bool consumeToken = !string.Equals(action, "copy", StringComparison.Ordinal);
+                SelectionToken validated = _engine.ValidateTokenForObsidianAction(tokenId, consumeToken);
+                if (validated == null)
+                {
+                    if (string.Equals(_copyInFlightToken, tokenId, StringComparison.Ordinal)) _copyInFlightToken = "";
+                    _pill.Hide();
+                    EmitDiagnostic("rejected", "token-invalid-or-expired", "obsidian", snap.Trigger, "obsidian", snap.Editability);
+                    return;
+                }
+                if (isCardAction)
+                {
+                    _pill.Hide();
+                }
+                EmitActionClicked(validated.TokenId, action, "", "obsidian", validated.Hwnd, validated.Editability, "obsidian", true);
+                if (!string.Equals(action, "copy", StringComparison.Ordinal))
+                {
+                    EmitDiagnostic("action", "clicked:" + action, "obsidian", validated.Trigger, "obsidian", validated.Editability);
+                }
+                return;
+            }
+
+            if (isCardAction)
+            {
+                _pill.Hide();
+            }
+
+            bool consumeExternal = !string.Equals(action, "copy", StringComparison.Ordinal);
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                ReadOutcome read = _engine.ReadSelectionForToken(_config, tokenId, consumeExternal);
+                _uiCtx.Post(delegate
+                {
+                    if (string.Equals(_copyInFlightToken, tokenId, StringComparison.Ordinal))
+                    {
+                        _copyInFlightToken = "";
+                    }
+                    if (_shuttingDown) return;
+                    // Guard against post-dismissal / Esc / window-switch / lock races while background read was in flight.
+                    if (!_engine.IsTokenActive(tokenId) || NativeMethods.IsWorkstationLocked() || NativeMethods.GetForegroundWindow() != snap.Hwnd)
+                    {
+                        DismissPillAndTokenIfNoCard();
+                        EmitDiagnostic("rejected", "dismissed-during-read", snap.ProcessName, snap.Trigger, read.Strategy ?? snap.Strategy, snap.Editability);
+                        return;
+                    }
+                    if (!read.Ok)
+                    {
+                        DismissPillAndTokenIfNoCard();
+                        EmitDiagnostic("rejected", read.Reason, snap.ProcessName, snap.Trigger, read.Strategy ?? snap.Strategy, snap.Editability);
+                        if (isCardAction && read.Reason == "no-selection-found")
+                        {
+                            _overlaySourceHwnd = snap.Hwnd;
+                            Rectangle errAnchor = ResolveCardAnchor(tokenId, snap.AnchorRect);
+                            _card.BeginTranslation(tokenId, errAnchor, "检测失败", "zh-Hans", "简体中文", false, "", action);
+                            _card.ShowError(tokenId, "未读取到选中的文本。请重新划选或双击文本后再试。", true);
+                        }
+                        return;
+                    }
+
+                    if (action == "copy")
+                    {
+                        CompleteCopyAction(read.Text, snap.ProcessName, snap.Trigger, read.Strategy, snap.Editability);
+                        return;
+                    }
+
+                    if (action == "speak")
+                    {
+                        _tts.Speak(read.Text, _config.TtsVoice, _config.TtsRate, _config.TtsVolume, "selection");
+                    }
+
+                    EmitActionClicked(tokenId, action, isCardAction ? read.Text : "", snap.ProcessName, snap.Hwnd, read.Editability, read.Strategy, false);
+                    EmitDiagnostic("action", "clicked:" + action, snap.ProcessName, snap.Trigger, read.Strategy, read.Editability);
+                }, null);
+            });
+        }
+
+        private void HandleReplaceRequest(string tokenId, string text)
+        {
+            SelectionToken tok;
+            string reason;
+            if (!_engine.TryBeginReplace(tokenId, out tok, out reason))
+            {
+                _card.ShowReplaceError(reason);
+                return;
+            }
+
+            if (tok.IsObsidian)
+            {
+                Dictionary<string, object> msg = new Dictionary<string, object>();
+                msg["type"] = "replace_obsidian";
+                msg["token"] = tokenId;
+                msg["text"] = text;
+                Emit(msg);
+                return;
+            }
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                ReplaceOutcome res = _engine.ReplaceSelectionInExternalApp(_config, tok, text);
+                _uiCtx.Post(delegate
+                {
+                    _engine.EndReplace(tokenId, res.Ok);
+                    Dictionary<string, object> msg = new Dictionary<string, object>();
+                    msg["type"] = "replace_result";
+                    msg["token"] = tokenId;
+                    msg["ok"] = res.Ok;
+                    msg["reason"] = res.Reason;
+                    Emit(msg);
+                    EmitDiagnostic("replace", res.Reason, tok.ProcessName, tok.Trigger, tok.Strategy, tok.Editability);
+
+                    if (res.Ok)
+                    {
+                        _card.ClearVolatileSourceAndHide();
+                        _overlaySourceHwnd = IntPtr.Zero;
+                    }
+                    else
+                    {
+                        _card.ShowReplaceError(res.Reason);
+                    }
+                }, null);
+            });
+        }
+
+        private void OnFocusMonitorTick(object sender, EventArgs e)
+        {
+            if (_shuttingDown) return;
+
+            bool locked = NativeMethods.IsWorkstationLocked();
+            IntPtr fg = NativeMethods.GetForegroundWindow();
+            if (locked)
+            {
+                _fgBlacklistedOrLocked = true;
+            }
+            else if (fg != _lastCheckedFgHwnd)
+            {
+                _lastCheckedFgHwnd = fg;
+                string fgProc = NativeMethods.GetProcessNameForWindow(fg);
+                _fgBlacklistedOrLocked = SelectionEngine.IsBlacklisted(_config, fgProc);
+            }
+
+            if (_captureActive) return;
+            if (!_pill.Visible && !_card.Visible) return;
+            if (locked)
+            {
+                DismissAll("workstation-locked");
+                return;
+            }
+            if (_cancelFocusGraceUntilTick != 0)
+            {
+                uint now = unchecked((uint)Environment.TickCount);
+                if (unchecked((int)(_cancelFocusGraceUntilTick - now)) > 0)
+                {
+                    return;
+                }
+                _cancelFocusGraceUntilTick = 0;
+            }
+            IntPtr menuHwnd = _card.SpeakMenuHandle;
+            if (_overlaySourceHwnd != IntPtr.Zero &&
+                fg != _overlaySourceHwnd &&
+                fg != _pill.Handle &&
+                fg != _card.Handle &&
+                (menuHwnd == IntPtr.Zero || fg != menuHwnd))
+            {
+                DismissAll("window-switched");
+            }
+        }
+
+        private void OnWatchdogTick(object sender, EventArgs e)
+        {
+            if (_parentPid <= 0) return;
+            try
+            {
+                using (Process p = Process.GetProcessById(_parentPid))
+                {
+                    if (p.HasExited) Shutdown();
+                }
+            }
+            catch
+            {
+                Shutdown();
+            }
+        }
+
+        private void HandleGlobalScreenshotHotkey()
+        {
+            if (_shuttingDown || _captureActive || !_config.Enabled) return;
+            if (_config.ScreenshotHotkeyDirectCapture)
+            {
+                StartScreenshotCapture();
+            }
+            else
+            {
+                ShowContextlessToolbarAt(Cursor.Position, "hotkey");
+            }
+        }
+
+        private void ShowContextlessToolbarAt(Point cursorPt, string trigger)
+        {
+            if (_shuttingDown || _captureActive || !_config.Enabled) return;
+            if (NativeMethods.IsWorkstationLocked()) return;
+            IntPtr fg = NativeMethods.GetForegroundWindow();
+            string procName = NativeMethods.GetProcessNameForWindow(fg);
+            if (SelectionEngine.IsBlacklisted(_config, procName))
+            {
+                EmitDiagnostic("rejected", "rejected:blacklist", procName, trigger, "contextless", "unknown");
+                return;
+            }
+            _previewMode = false;
+            _card.ClearVolatileSourceAndHide();
+            _tts.Stop();
+            _engine.InvalidateActiveToken();
+            _overlaySourceHwnd = fg;
+            _pill.ShowForContextless(cursorPt);
+            EmitDiagnostic("offer", "contextless-toolbar", procName, trigger, "contextless", "unknown");
+        }
+
+        private void StartScreenshotCapture()
+        {
+            if (_shuttingDown || _captureActive) return;
+            if (NativeMethods.IsWorkstationLocked())
+            {
+                EmitScreenshotResult(false, false, "standard", "", false, 0, 0, "workstation-locked");
+                return;
+            }
+
+            _swallowingAltRightClick = false;
+            _captureActive = true;
+            _gestureTimer.Stop();
+            _focusMonitorTimer.Stop();
+
+            // Preserve Toolbar state so cancelling screenshot restores it seamlessly.
+            _preCapturePillSnapshot = _pill.CaptureRestoreSnapshot();
+            if (_pill.Visible) _pill.Hide();
+            _card.ClearVolatileSourceAndHide();
+            _tts.Stop();
+
+            HashSet<IntPtr> excluded = new HashSet<IntPtr>();
+            if (_pill != null && !_pill.IsDisposed) excluded.Add(_pill.Handle);
+            if (_card != null && !_card.IsDisposed)
+            {
+                excluded.Add(_card.Handle);
+                IntPtr mh = _card.SpeakMenuHandle;
+                if (mh != IntPtr.Zero) excluded.Add(mh);
+            }
+
+            _activeSnapshot = CaptureEngine.CaptureFrozenDesktop(excluded);
+            if (_activeSnapshot == null)
+            {
+                _captureActive = false;
+                _pill.RestoreSnapshot(_preCapturePillSnapshot);
+                _preCapturePillSnapshot = null;
+                _focusMonitorTimer.Start();
+                EmitScreenshotResult(false, false, "standard", "", false, 0, 0, "desktop-capture-failed");
+                return;
+            }
+
+            _captureOverlay = new CaptureOverlayForm(
+                _activeSnapshot,
+                _config.ScreenshotWindowFocusEnabled,
+                _config.Theme,
+                _config.ActivePalette ?? ThemePalette.ForTheme(_config.Theme),
+                _obsidianPid,
+                _overlaySourceHwnd,
+                ResolveObsidianContentRectSync,
+                ResolveObsidianSubRegionsSync);
+            _captureOverlay.SessionFinished += OnCaptureSessionFinished;
+            _captureOverlay.Show();
+            _captureOverlay.Activate();
+        }
+
+        private void OnCaptureSessionFinished(CaptureSessionResult res)
+        {
+            CaptureOverlayForm overlay = _captureOverlay;
+            _captureOverlay = null;
+            FrozenDesktopSnapshot snap = _activeSnapshot;
+            _activeSnapshot = null;
+            PillRestoreSnapshot pillSnap = _preCapturePillSnapshot;
+            _preCapturePillSnapshot = null;
+            _captureActive = false;
+
+            HelperUtils.SafeDispose(snap);
+            if (overlay != null)
+            {
+                _uiCtx.Post(delegate { if (!overlay.IsDisposed) HelperUtils.SafeDispose(overlay); }, null);
+            }
+
+            if (res == null || res.Cancelled)
+            {
+                // Restore original foreground window so _focusMonitorTimer and subsequent pill actions stay bound to it.
+                if (_overlaySourceHwnd != IntPtr.Zero && NativeMethods.IsWindowVisible(_overlaySourceHwnd))
+                {
+                    NativeMethods.SetForegroundWindow(_overlaySourceHwnd);
+                }
+                _cancelFocusGraceUntilTick = unchecked((uint)Environment.TickCount + 500u);
+                // Cancel keeps previously open Floating Toolbar open.
+                _pill.RestoreSnapshot(pillSnap);
+                // For contextless toolbar (no text token bound to a specific HWND), re-anchor focus tracking to current live foreground.
+                if (pillSnap != null && pillSnap.Contextless)
+                {
+                    _overlaySourceHwnd = NativeMethods.GetForegroundWindow();
+                }
+                _focusMonitorTimer.Start();
+                EmitScreenshotResult(false, true, "standard", "", false, 0, 0, "cancelled");
+                return;
+            }
+
+            // Confirm auto-closes Floating Toolbar (User Decision #1).
+            _engine.InvalidateActiveToken();
+            _overlaySourceHwnd = IntPtr.Zero;
+
+            Bitmap finalBmp = res.FinalBitmap;
+            CaptureSaveOutcome saveOutcome;
+            try
+            {
+                saveOutcome = CaptureEngine.CommitCapturedBitmap(finalBmp, _config.ScreenshotSaveDir);
+            }
+            finally
+            {
+                HelperUtils.SafeDispose(finalBmp);
+            }
+
+            string finalReason = saveOutcome.Reason;
+            if (string.Equals(res.Reason, "protected-drm-black-frame", StringComparison.Ordinal))
+            {
+                finalReason = "检测到受版权保护的硬件视频层，系统禁止捕获该画面（已输出黑帧）";
+            }
+
+            EmitScreenshotResult(
+                saveOutcome.Ok,
+                false,
+                res.Mode ?? "standard",
+                saveOutcome.SavedPath ?? "",
+                saveOutcome.CopiedToClipboard,
+                saveOutcome.Width,
+                saveOutcome.Height,
+                finalReason);
+
+            _focusMonitorTimer.Start();
+        }
+
+        private void SendObsidianWindowProbe(string type, string probeId, IntPtr obsidianHwnd, Rectangle winBounds)
+        {
+            Dictionary<string, object> msg = new Dictionary<string, object>();
+            msg["type"] = type;
+            msg["probeId"] = probeId;
+            msg["hwnd"] = FormatHwnd(obsidianHwnd);
+            if (winBounds.Width > 0 && winBounds.Height > 0)
+            {
+                msg["winX"] = winBounds.X;
+                msg["winY"] = winBounds.Y;
+                msg["winW"] = winBounds.Width;
+                msg["winH"] = winBounds.Height;
+            }
+            Emit(msg);
+        }
+
+        private static bool TryGetClientScreenOrigin(IntPtr hwnd, out NativeMethods.POINT origin)
+        {
+            origin = new NativeMethods.POINT { X = 0, Y = 0 };
+            return NativeMethods.ClientToScreen(hwnd, ref origin);
+        }
+
+        private Rectangle ResolveObsidianContentRectSync(IntPtr obsidianHwnd)
+        {
+            if (obsidianHwnd == IntPtr.Zero) return Rectangle.Empty;
+            string probeId = Guid.NewGuid().ToString("N");
+            PendingContentRectProbe pending = new PendingContentRectProbe();
+            lock (_probeLock)
+            {
+                _pendingContentRectProbes[probeId] = pending;
+            }
+            try
+            {
+                Rectangle winRect;
+                NativeMethods.TryGetVisibleWindowBounds(obsidianHwnd, out winRect);
+                SendObsidianWindowProbe("obsidian_content_rect_probe", probeId, obsidianHwnd, winRect);
+
+                NativeMethods.POINT origin;
+                if (pending.Done.Wait(140) && pending.Ok && pending.Width >= 160 && pending.Height >= 120 &&
+                    TryGetClientScreenOrigin(obsidianHwnd, out origin))
+                {
+                    return new Rectangle(origin.X + pending.ClientX, origin.Y + pending.ClientY, pending.Width, pending.Height);
+                }
+            }
+            catch
+            {
+            }
+            finally
+            {
+                lock (_probeLock)
+                {
+                    _pendingContentRectProbes.Remove(probeId);
+                }
+                HelperUtils.SafeDispose(pending.Done);
+            }
+            return Rectangle.Empty;
+        }
+
+        private List<Rectangle> ResolveObsidianSubRegionsSync(IntPtr obsidianHwnd, Rectangle winBounds)
+        {
+            List<Rectangle> screenRegions = new List<Rectangle>();
+            if (obsidianHwnd == IntPtr.Zero) return screenRegions;
+
+            string probeId = Guid.NewGuid().ToString("N");
+            PendingObsidianRegionsProbe pending = new PendingObsidianRegionsProbe();
+            lock (_probeLock)
+            {
+                _pendingRegionsProbes[probeId] = pending;
+            }
+            try
+            {
+                SendObsidianWindowProbe("obsidian_regions_probe", probeId, obsidianHwnd, winBounds);
+
+                NativeMethods.POINT origin;
+                if (pending.Done.Wait(180) && pending.ClientRegions.Count > 0 &&
+                    TryGetClientScreenOrigin(obsidianHwnd, out origin))
+                {
+                    for (int i = 0; i < pending.ClientRegions.Count; i++)
+                    {
+                        Rectangle r = pending.ClientRegions[i];
+                        screenRegions.Add(new Rectangle(origin.X + r.X, origin.Y + r.Y, r.Width, r.Height));
+                    }
+                }
+            }
+            catch
+            {
+            }
+            finally
+            {
+                lock (_probeLock)
+                {
+                    _pendingRegionsProbes.Remove(probeId);
+                }
+                HelperUtils.SafeDispose(pending.Done);
+            }
+            return screenRegions;
+        }
+
+        private void EmitScreenshotResult(
+            bool ok,
+            bool cancelled,
+            string mode,
+            string savedPath,
+            bool copiedToClipboard,
+            int width,
+            int height,
+            string reason)
+        {
+            Dictionary<string, object> msg = new Dictionary<string, object>();
+            msg["type"] = "screenshot_result";
+            msg["ok"] = ok;
+            msg["cancelled"] = cancelled;
+            msg["mode"] = mode ?? "standard";
+            msg["savedPath"] = savedPath ?? "";
+            msg["copiedToClipboard"] = copiedToClipboard;
+            msg["width"] = width;
+            msg["height"] = height;
+            msg["reason"] = reason ?? "";
+            Emit(msg);
+        }
+
+        private void DismissAll(string reason)
+        {
+            _previewMode = false;
+            _copyInFlightToken = "";
+            _draggedCardToken = "";
+            _draggedCardAnchor = Rectangle.Empty;
+            string activeCardToken = _card.Visible ? _card.ActiveTokenId : "";
+            if (_pill.Visible) _pill.Hide();
+            _card.ClearVolatileSourceAndHide();
+            _tts.Stop();
+            _engine.InvalidateActiveToken();
+            _overlaySourceHwnd = IntPtr.Zero;
+
+            if (!string.IsNullOrEmpty(activeCardToken) && !string.Equals(activeCardToken, "preview", StringComparison.Ordinal))
+            {
+                EmitCancelTranslation(activeCardToken, reason);
+            }
+        }
+
+        private void OnTtsStateChanged(string state, string message, string target)
+        {
+            _uiCtx.Post(delegate
+            {
+                bool speaking = string.Equals(state, "speaking", StringComparison.OrdinalIgnoreCase);
+                bool isSelectionTarget = string.IsNullOrEmpty(target) || string.Equals(target, "selection", StringComparison.Ordinal);
+                _pill.SetSpeakingState(speaking && isSelectionTarget);
+                _card.SetTtsState(state, target, message);
+
+                if (!speaking && isSelectionTarget && _pill.Visible)
+                {
+                    SelectionToken tok = _engine.GetActiveTokenSnapshot();
+                    if (tok != null && tok.ConsumedForAction)
+                    {
+                        _pill.Hide();
+                        _engine.InvalidateActiveToken();
+                    }
+                }
+                Dictionary<string, object> msg = new Dictionary<string, object>();
+                msg["type"] = "tts_state";
+                msg["state"] = state;
+                msg["target"] = target ?? "";
+                msg["message"] = message ?? "";
+                Emit(msg);
+            }, null);
+        }
+
+        private void OnSherpaStatusChanged(SherpaStatusInfo info)
+        {
+            if (info == null) return;
+            _uiCtx.Post(delegate
+            {
+                Dictionary<string, object> msg = new Dictionary<string, object>();
+                msg["type"] = "sherpa_status";
+                msg["ready"] = info.Ready;
+                msg["loaded"] = info.Loaded;
+                msg["modelId"] = info.ModelId ?? "";
+                msg["numSpeakers"] = info.NumSpeakers;
+                msg["sampleRate"] = info.SampleRate;
+                msg["error"] = info.Error ?? "";
+                Emit(msg);
+            }, null);
+        }
+
+        private void StartStdinReader()
+        {
+            Thread t = new Thread(delegate()
+            {
+                try
+                {
+                    string line;
+                    while ((line = Console.In.ReadLine()) != null)
+                    {
+                        string trimmed = line.Trim();
+                        if (trimmed.Length == 0) continue;
+                        try
+                        {
+                            Dictionary<string, object> cmd = _json.Deserialize<Dictionary<string, object>>(trimmed);
+                            if (cmd != null)
+                            {
+                                string msgType = HelperUtils.GetString(cmd, "type", "");
+                                // Resolve synchronous Obsidian Tier-0 probes directly on reader thread to avoid UI deadlock.
+                                if (string.Equals(msgType, "obsidian_content_rect_result", StringComparison.Ordinal))
+                                {
+                                    HandleObsidianContentRectResult(cmd);
+                                    continue;
+                                }
+                                if (string.Equals(msgType, "obsidian_regions_result", StringComparison.Ordinal))
+                                {
+                                    HandleObsidianRegionsResult(cmd);
+                                    continue;
+                                }
+                                _uiCtx.Post(delegate { HandleCommandOnUi(cmd); }, null);
+                            }
+                        }
+                        catch { }
+                    }
+                }
+                catch { }
+                finally
+                {
+                    _uiCtx.Post(delegate { Shutdown(); }, null);
+                }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        private void HandleObsidianContentRectResult(Dictionary<string, object> cmd)
+        {
+            string pid = HelperUtils.GetString(cmd, "probeId", "");
+            lock (_probeLock)
+            {
+                PendingContentRectProbe pending;
+                if (_pendingContentRectProbes.TryGetValue(pid, out pending) && pending != null)
+                {
+                    pending.Ok = HelperUtils.GetBool(cmd, "ok", false);
+                    pending.ClientX = HelperUtils.GetInt(cmd, "clientX", 0);
+                    pending.ClientY = HelperUtils.GetInt(cmd, "clientY", 0);
+                    pending.Width = HelperUtils.GetInt(cmd, "width", 0);
+                    pending.Height = HelperUtils.GetInt(cmd, "height", 0);
+                    try { pending.Done.Set(); } catch { }
+                }
+            }
+        }
+
+        private void HandleObsidianRegionsResult(Dictionary<string, object> cmd)
+        {
+            string pid = HelperUtils.GetString(cmd, "probeId", "");
+            lock (_probeLock)
+            {
+                PendingObsidianRegionsProbe pendingReg;
+                if (_pendingRegionsProbes.TryGetValue(pid, out pendingReg) && pendingReg != null)
+                {
+                    object rawRegs;
+                    if (cmd.TryGetValue("regions", out rawRegs) && rawRegs != null && !(rawRegs is string))
+                    {
+                        System.Collections.IEnumerable regSeq = rawRegs as System.Collections.IEnumerable;
+                        if (regSeq != null)
+                        {
+                            foreach (object regObj in regSeq)
+                            {
+                                Dictionary<string, object> item = regObj as Dictionary<string, object>;
+                                if (item == null) continue;
+                                int rx = HelperUtils.GetInt(item, "x", 0);
+                                int ry = HelperUtils.GetInt(item, "y", 0);
+                                int rw = HelperUtils.GetInt(item, "w", 0);
+                                int rh = HelperUtils.GetInt(item, "h", 0);
+                                if (rw >= 24 && rh >= 24)
+                                {
+                                    pendingReg.ClientRegions.Add(new Rectangle(rx, ry, rw, rh));
+                                }
+                            }
+                        }
+                    }
+                    try { pendingReg.Done.Set(); } catch { }
+                }
+            }
+        }
+
+        private void HandleCommandOnUi(Dictionary<string, object> cmd)
+        {
+            string type = HelperUtils.GetString(cmd, "type", "");
+            switch (type)
+            {
+                case "configure":
+                    ApplyConfiguration(cmd);
+                    break;
+                case "obsidian_probe_result":
+                    HandleObsidianProbeResult(cmd);
+                    break;
+                case "translation_start":
+                    HandleTranslationStart(cmd);
+                    break;
+                case "copy_text":
+                    HandleCopyTextCommand(cmd);
+                    break;
+                case "start_screenshot":
+                    StartScreenshotCapture();
+                    break;
+                case "show_quick_toolbar":
+                    ShowContextlessToolbarAt(Cursor.Position, "hotkey");
+                    break;
+                case "pause_hotkey":
+                    _hotkeyPaused = HelperUtils.GetBool(cmd, "paused", false);
+                    break;
+                case "pick_folder":
+                    HandlePickFolderCommand(cmd);
+                    break;
+                case "translation_delta":
+                    _card.AppendDelta(HelperUtils.GetString(cmd, "token", ""), HelperUtils.GetString(cmd, "delta", ""));
+                    break;
+                case "translation_status":
+                    _card.SetStatus(HelperUtils.GetString(cmd, "token", ""), HelperUtils.GetString(cmd, "status", ""));
+                    break;
+                case "translation_done":
+                    _card.CompleteTranslation(HelperUtils.GetString(cmd, "token", ""), HelperUtils.GetString(cmd, "text", ""), HelperUtils.GetBool(cmd, "truncated", false));
+                    break;
+                case "translation_error":
+                    HandleTranslationError(cmd);
+                    break;
+                case "obsidian_replace_done":
+                    HandleObsidianReplaceDone(cmd);
+                    break;
+                case "speak":
+                    _tts.Speak(
+                        HelperUtils.GetString(cmd, "text", ""),
+                        HelperUtils.GetString(cmd, "voice", _config.TtsVoice),
+                        HelperUtils.GetInt(cmd, "rate", _config.TtsRate),
+                        HelperUtils.GetInt(cmd, "volume", _config.TtsVolume),
+                        HelperUtils.GetString(cmd, "target", "selection"));
+                    break;
+                case "stop_speak":
+                    _tts.Stop();
+                    break;
+                case "unload_sherpa":
+                    _tts.UnloadSherpa();
+                    break;
+                case "dismiss":
+                    DismissAll("host-dismiss");
+                    break;
+                case "preview_ui":
+                    ShowUiPreview();
+                    break;
+                case "self_test":
+                    EmitSelfTest();
+                    break;
+                case "shutdown":
+                    Shutdown();
+                    break;
+            }
+        }
+
+        private void HandleTranslationStart(Dictionary<string, object> cmd)
+        {
+            string token = HelperUtils.GetString(cmd, "token", "");
+            string sourceText = HelperUtils.GetString(cmd, "sourceText", "");
+            string sourceLabel = HelperUtils.GetString(cmd, "sourceLabel", "自动检测");
+            string targetCode = HelperUtils.GetString(cmd, "targetCode", "zh-Hans");
+            string targetLabel = HelperUtils.GetString(cmd, "targetLabel", "简体中文");
+            bool canReplace = HelperUtils.GetBool(cmd, "canReplace", false);
+            string mode = HelperUtils.GetString(cmd, "mode", "translate");
+            SelectionToken tok = _engine.GetActiveTokenSnapshot();
+            if (!_engine.IsTokenActive(token) || tok == null || NativeMethods.IsWorkstationLocked() || NativeMethods.GetForegroundWindow() != tok.Hwnd)
+            {
+                EmitCancelTranslation(token, "stale-before-card");
+                return;
+            }
+            _overlaySourceHwnd = tok.Hwnd;
+            _pill.Hide();
+            Rectangle cardAnchor = ResolveCardAnchor(token, tok.AnchorRect);
+            _card.BeginTranslation(token, cardAnchor, sourceLabel, targetCode, targetLabel, canReplace, sourceText, mode);
+        }
+
+        private void HandleCopyTextCommand(Dictionary<string, object> cmd)
+        {
+            string token = HelperUtils.GetString(cmd, "token", "");
+            string text = HelperUtils.GetString(cmd, "text", "");
+            if (string.Equals(_copyInFlightToken, token, StringComparison.Ordinal))
+            {
+                _copyInFlightToken = "";
+            }
+            SelectionToken activeTok = _engine.GetActiveTokenSnapshot();
+            string trigger = activeTok != null ? activeTok.Trigger : "none";
+            string editability = activeTok != null ? activeTok.Editability : "unknown";
+            if (!_pill.Visible ||
+                !string.Equals(token, _pill.ActiveTokenId, StringComparison.Ordinal) ||
+                !_engine.IsTokenActive(token) ||
+                NativeMethods.IsWorkstationLocked())
+            {
+                if (_pill.Visible && string.Equals(token, _pill.ActiveTokenId, StringComparison.Ordinal))
+                {
+                    DismissPillAndTokenIfNoCard();
+                }
+                EmitDiagnostic("rejected", "stale-or-locked-copy", "obsidian", trigger, "obsidian", editability);
+                return;
+            }
+            if (string.IsNullOrEmpty(text))
+            {
+                DismissPillAndTokenIfNoCard();
+                EmitDiagnostic("copy", "empty-selection", "obsidian", trigger, "obsidian", editability);
+                return;
+            }
+            CompleteCopyAction(text, "obsidian", trigger, "obsidian", editability);
+        }
+
+        private void HandlePickFolderCommand(Dictionary<string, object> cmd)
+        {
+            string reqId = HelperUtils.GetString(cmd, "requestId", "");
+            string initialDir = HelperUtils.GetString(cmd, "initialDir", "");
+            if (Interlocked.CompareExchange(ref _folderPickerInFlight, 1, 0) != 0)
+            {
+                EmitFolderPicked(reqId, null);
+                return;
+            }
+            Thread pickThread = new Thread(delegate()
+            {
+                string picked = null;
+                try
+                {
+                    picked = CaptureEngine.PickFolderDialog(initialDir);
+                }
+                catch { }
+                finally
+                {
+                    Interlocked.Exchange(ref _folderPickerInFlight, 0);
+                }
+                EmitFolderPicked(reqId, picked);
+            });
+            pickThread.SetApartmentState(ApartmentState.STA);
+            pickThread.IsBackground = true;
+            pickThread.Start();
+        }
+
+        private void HandleTranslationError(Dictionary<string, object> cmd)
+        {
+            string errToken = HelperUtils.GetString(cmd, "token", "");
+            string errText = HelperUtils.GetString(cmd, "error", "翻译失败");
+            string errMode = HelperUtils.GetString(cmd, "mode", "translate");
+            if (!_card.Visible || !string.Equals(_card.ActiveTokenId, errToken, StringComparison.Ordinal))
+            {
+                SelectionToken activeTok = _engine.GetActiveTokenSnapshot();
+                if (!string.IsNullOrEmpty(errToken) &&
+                    activeTok != null &&
+                    string.Equals(activeTok.TokenId, errToken, StringComparison.Ordinal) &&
+                    !NativeMethods.IsWorkstationLocked())
+                {
+                    _overlaySourceHwnd = activeTok.Hwnd;
+                    _pill.Hide();
+                    Rectangle errAnchor = ResolveCardAnchor(errToken, activeTok.AnchorRect);
+                    _card.BeginTranslation(errToken, errAnchor, "检测失败", "zh-Hans", "简体中文", false, "", errMode);
+                    _card.ShowError(errToken, errText, true);
+                    return;
+                }
+            }
+            _card.ShowError(errToken, errText);
+        }
+
+        private void HandleObsidianReplaceDone(Dictionary<string, object> cmd)
+        {
+            string token = HelperUtils.GetString(cmd, "token", "");
+            bool ok = HelperUtils.GetBool(cmd, "ok", false);
+            _engine.EndReplace(token, ok);
+            if (ok)
+            {
+                _card.ClearVolatileSourceAndHide();
+                _overlaySourceHwnd = IntPtr.Zero;
+            }
+            else
+            {
+                _card.ShowReplaceError(HelperUtils.GetString(cmd, "reason", "无法替换"));
+            }
+        }
+
+        private void ApplyConfiguration(Dictionary<string, object> cmd)
+        {
+            _config.Enabled = HelperUtils.GetBool(cmd, "enabled", _config.Enabled);
+            _config.DragEnabled = HelperUtils.GetBool(cmd, "dragEnabled", _config.DragEnabled);
+            _config.DblClickEnabled = HelperUtils.GetBool(cmd, "dblClickEnabled", _config.DblClickEnabled);
+            _config.CompatFallbackEnabled = HelperUtils.GetBool(cmd, "compatFallbackEnabled", _config.CompatFallbackEnabled);
+            _config.TtsVoice = HelperUtils.GetString(cmd, "ttsVoice", _config.TtsVoice);
+            _config.TtsRate = HelperUtils.GetInt(cmd, "ttsRate", _config.TtsRate);
+            _config.TtsVolume = HelperUtils.GetInt(cmd, "ttsVolume", _config.TtsVolume);
+            if (cmd.ContainsKey("sherpaTts"))
+            {
+                _tts.ConfigureSherpa(ParseSherpaSpec(cmd["sherpaTts"] as Dictionary<string, object>));
+            }
+            _config.ToolbarScale = ScaleBounds.ClampToolbar(HelperUtils.GetInt(cmd, "toolbarScale", _config.ToolbarScale));
+            _config.TranslationFontScale = ScaleBounds.ClampFont(HelperUtils.GetInt(cmd, "translationFontScale", _config.TranslationFontScale));
+            _config.ToolbarFontBold = HelperUtils.GetBool(cmd, "toolbarFontBold", _config.ToolbarFontBold);
+            _config.ToolbarTextColor = HelperUtils.GetString(cmd, "toolbarTextColor", _config.ToolbarTextColor);
+            if (cmd.ContainsKey("toolbarOrder"))
+            {
+                List<string> rawOrder = HelperUtils.GetStringList(cmd["toolbarOrder"]);
+                _config.ToolbarOrder = ActionPillForm.NormalizeButtonOrder(rawOrder);
+            }
+            _config.ScreenshotSaveDir = HelperUtils.GetString(cmd, "screenshotSaveDir", _config.ScreenshotSaveDir);
+            _config.ScreenshotWindowFocusEnabled = HelperUtils.GetBool(cmd, "screenshotWindowFocusEnabled", _config.ScreenshotWindowFocusEnabled);
+            _config.ScreenshotHotkey = HelperUtils.GetString(cmd, "screenshotHotkey", _config.ScreenshotHotkey);
+            _config.ScreenshotHotkeyCtrl = HelperUtils.GetBool(cmd, "screenshotHotkeyCtrl", _config.ScreenshotHotkeyCtrl);
+            _config.ScreenshotHotkeyAlt = HelperUtils.GetBool(cmd, "screenshotHotkeyAlt", _config.ScreenshotHotkeyAlt);
+            _config.ScreenshotHotkeyShift = HelperUtils.GetBool(cmd, "screenshotHotkeyShift", _config.ScreenshotHotkeyShift);
+            _config.ScreenshotHotkeyWin = HelperUtils.GetBool(cmd, "screenshotHotkeyWin", _config.ScreenshotHotkeyWin);
+            _config.ScreenshotHotkeyVk = HelperUtils.GetInt(cmd, "screenshotHotkeyVk", _config.ScreenshotHotkeyVk);
+            _config.ScreenshotHotkeyDirectCapture = HelperUtils.GetBool(cmd, "screenshotHotkeyDirectCapture", _config.ScreenshotHotkeyDirectCapture);
+            _config.AltRightClickToolbarEnabled = HelperUtils.GetBool(cmd, "altRightClickToolbarEnabled", _config.AltRightClickToolbarEnabled);
+            _config.Theme = HelperUtils.GetString(cmd, "theme", _config.Theme);
+            _config.SkinId = HelperUtils.GetString(cmd, "skinId", "default");
+            Dictionary<string, object> skinPaletteDict = null;
+            object rawSkinPalette;
+            if (cmd.TryGetValue("skinPalette", out rawSkinPalette))
+            {
+                skinPaletteDict = rawSkinPalette as Dictionary<string, object>;
+            }
+            _config.ActivePalette = ThemePalette.FromSkinDictionary(skinPaletteDict, _config.SkinId, _config.Theme);
+
+            if (cmd.ContainsKey("blacklist"))
+            {
+                ReplaceNormalizedProcessSet(_config.Blacklist, cmd["blacklist"]);
+            }
+            if (cmd.ContainsKey("terminals"))
+            {
+                ReplaceNormalizedProcessSet(_config.Terminals, cmd["terminals"]);
+            }
+            if (cmd.ContainsKey("languages"))
+            {
+                List<LanguageOption> langs = ParseLanguages(cmd["languages"]);
+                if (langs != null && langs.Count > 0)
+                {
+                    _config.Languages = langs;
+                    _card.SetLanguages(langs);
+                }
+            }
+
+            _pill.ApplyScale(_config.ToolbarScale);
+            _pill.ApplyButtonOrder(_config.ToolbarOrder);
+            _card.ApplyScale(_config.ToolbarScale, _config.TranslationFontScale);
+            ThemePalette activePalette = _config.ActivePalette ?? ThemePalette.ForTheme(_config.Theme);
+            _pill.ApplyPalette(activePalette);
+            _pill.ApplyTypography(_config.ToolbarFontBold, _config.ToolbarTextColor);
+            _card.ApplyPalette(activePalette);
+            PositionPreviewPillRelativeToCard();
+            _lastCheckedFgHwnd = IntPtr.Zero;
+            if (!_config.Enabled)
+            {
+                DismissAll("disabled");
+            }
+        }
+
+        private static void ReplaceNormalizedProcessSet(HashSet<string> target, object rawValue)
+        {
+            List<string> items = HelperUtils.GetStringList(rawValue);
+            if (items == null) return;
+            target.Clear();
+            for (int i = 0; i < items.Count; i++)
+            {
+                string v = items[i].Trim().ToLowerInvariant();
+                if (v.EndsWith(".exe")) v = v.Substring(0, v.Length - 4);
+                if (v.Length > 0) target.Add(v);
+            }
+        }
+
+        private static SherpaTtsSpec ParseSherpaSpec(Dictionary<string, object> st)
+        {
+            if (st == null || !HelperUtils.GetBool(st, "enabled", false))
+            {
+                return new SherpaTtsSpec();
+            }
+            SherpaTtsSpec spec = new SherpaTtsSpec();
+            spec.Enabled = true;
+            spec.ModelId = HelperUtils.GetString(st, "modelId", "");
+            spec.RuntimeDir = HelperUtils.GetString(st, "runtimeDir", "");
+            spec.Family = HelperUtils.GetString(st, "family", "vits");
+            spec.ModelPath = HelperUtils.GetString(st, "modelPath", "");
+            spec.VoicesPath = HelperUtils.GetString(st, "voicesPath", "");
+            spec.TokensPath = HelperUtils.GetString(st, "tokensPath", "");
+            spec.DataDir = HelperUtils.GetString(st, "dataDir", "");
+            spec.LexiconPath = HelperUtils.GetString(st, "lexiconPath", "");
+            spec.VocoderPath = HelperUtils.GetString(st, "vocoderPath", "");
+            spec.RuleFsts = HelperUtils.GetString(st, "ruleFsts", "");
+            spec.RuleFars = HelperUtils.GetString(st, "ruleFars", "");
+            spec.SpeakerId = HelperUtils.GetInt(st, "speakerId", -1);
+            spec.ZhSpeakerId = HelperUtils.GetInt(st, "zhSpeakerId", 0);
+            spec.EnSpeakerId = HelperUtils.GetInt(st, "enSpeakerId", 0);
+            spec.Threads = HelperUtils.GetInt(st, "threads", 2);
+            spec.IdleUnloadSec = HelperUtils.GetInt(st, "idleUnloadSec", 300);
+            return spec;
+        }
+
+        private static List<LanguageOption> ParseLanguages(object rawValue)
+        {
+            if (rawValue == null || rawValue is string) return null;
+            System.Collections.IEnumerable langSeq = rawValue as System.Collections.IEnumerable;
+            if (langSeq == null) return null;
+            List<LanguageOption> langs = new List<LanguageOption>();
+            foreach (object rawLang in langSeq)
+            {
+                Dictionary<string, object> item = rawLang as Dictionary<string, object>;
+                if (item == null) continue;
+                string code = HelperUtils.GetString(item, "code", "");
+                string label = HelperUtils.GetString(item, "label", code);
+                if (code.Length > 0) langs.Add(new LanguageOption(code, label));
+            }
+            return langs;
+        }
+
+        private void PositionPreviewPillRelativeToCard()
+        {
+            if (!_previewMode || !_pill.Visible || !_card.Visible) return;
+            Rectangle wa = Screen.FromPoint(_card.Location).WorkingArea;
+            int pillX = Math.Max(wa.Left + 8, Math.Min(wa.Right - _pill.Width - 8, _card.Left));
+            int pillY = _card.Top - _pill.Height - 10;
+            if (pillY < wa.Top + 8)
+            {
+                pillY = Math.Min(wa.Bottom - _pill.Height - 8, _card.Bottom + 10);
+            }
+            _pill.ShowTopMostNoActivate(new Point(pillX, pillY));
+        }
+
+        private void ShowUiPreview()
+        {
+            _engine.InvalidateActiveToken();
+            _previewMode = true;
+            _overlaySourceHwnd = NativeMethods.GetForegroundWindow();
+            Point cursor = Cursor.Position;
+            Rectangle anchor = new Rectangle(cursor.X, cursor.Y, 4, 24);
+            _card.ShowPreview(anchor);
+            _pill.ShowForOffer("preview", anchor);
+            PositionPreviewPillRelativeToCard();
+        }
+
+        private void EmitReady()
+        {
+            List<Dictionary<string, object>> voices = new List<Dictionary<string, object>>();
+            List<VoiceDescriptor> list = _tts.GetVoices();
+            for (int i = 0; i < list.Count; i++)
+            {
+                Dictionary<string, object> v = new Dictionary<string, object>();
+                v["name"] = list[i].Name;
+                v["culture"] = list[i].Culture;
+                v["gender"] = list[i].Gender;
+                voices.Add(v);
+            }
+            Dictionary<string, object> msg = new Dictionary<string, object>();
+            msg["type"] = "ready";
+            msg["pid"] = Process.GetCurrentProcess().Id;
+            msg["version"] = "2.0.0";
+            msg["mouseHookActive"] = _mouseHook != IntPtr.Zero;
+            msg["kbdHookActive"] = _kbdHook != IntPtr.Zero;
+            msg["defaultPicturesDir"] = NativeMethods.GetPicturesFolderPath();
+            msg["voices"] = voices;
+            Emit(msg);
+        }
+
+        private void EmitSelfTest()
+        {
+            IntPtr fg = NativeMethods.GetForegroundWindow();
+            string procName = NativeMethods.GetProcessNameForWindow(fg);
+            Dictionary<string, object> msg = new Dictionary<string, object>();
+            msg["type"] = "self_test_result";
+            msg["pid"] = Process.GetCurrentProcess().Id;
+            msg["mouseHookActive"] = _mouseHook != IntPtr.Zero;
+            msg["kbdHookActive"] = _kbdHook != IntPtr.Zero;
+            msg["foregroundProcess"] = procName;
+            msg["foregroundBlacklisted"] = SelectionEngine.IsBlacklisted(_config, procName);
+            msg["foregroundTerminal"] = SelectionEngine.IsTerminal(_config, procName);
+            msg["voiceCount"] = _tts.GetVoices().Count;
+            msg["locked"] = NativeMethods.IsWorkstationLocked();
+            Emit(msg);
+        }
+
+        private void EmitCancelTranslation(string token, string reason)
+        {
+            Dictionary<string, object> msg = new Dictionary<string, object>();
+            msg["type"] = "cancel_translation";
+            msg["token"] = token;
+            if (!string.IsNullOrEmpty(reason)) msg["reason"] = reason;
+            Emit(msg);
+        }
+
+        private void EmitActionClicked(
+            string token,
+            string action,
+            string text,
+            string processName,
+            IntPtr hwnd,
+            string editability,
+            string strategy,
+            bool isObsidian)
+        {
+            Dictionary<string, object> msg = new Dictionary<string, object>();
+            msg["type"] = "action_clicked";
+            msg["token"] = token;
+            msg["action"] = action;
+            msg["text"] = text ?? "";
+            msg["processName"] = processName ?? "";
+            msg["hwnd"] = FormatHwnd(hwnd);
+            msg["editability"] = editability ?? "unknown";
+            msg["strategy"] = strategy ?? "none";
+            msg["isObsidian"] = isObsidian;
+            Emit(msg);
+        }
+
+        private void EmitFolderPicked(string requestId, string path)
+        {
+            Dictionary<string, object> msg = new Dictionary<string, object>();
+            msg["type"] = "folder_picked";
+            msg["requestId"] = requestId;
+            msg["ok"] = !string.IsNullOrEmpty(path);
+            msg["path"] = path ?? "";
+            Emit(msg);
+        }
+
+        private void EmitOffer(SelectionToken tok)
+        {
+            Dictionary<string, object> rect = new Dictionary<string, object>();
+            rect["x"] = tok.AnchorRect.X;
+            rect["y"] = tok.AnchorRect.Y;
+            rect["w"] = tok.AnchorRect.Width;
+            rect["h"] = tok.AnchorRect.Height;
+
+            Dictionary<string, object> msg = new Dictionary<string, object>();
+            msg["type"] = "selection_offer";
+            msg["token"] = tok.TokenId;
+            msg["trigger"] = tok.Trigger;
+            msg["processName"] = tok.ProcessName;
+            msg["hwnd"] = FormatHwnd(tok.Hwnd);
+            msg["pid"] = tok.Pid;
+            msg["strategy"] = tok.Strategy;
+            msg["editability"] = tok.Editability;
+            msg["isObsidian"] = tok.IsObsidian;
+            msg["rect"] = rect;
+            Emit(msg);
+        }
+
+        private void EmitDiagnostic(string ev, string reason, string processName, string trigger, string strategy, string editability)
+        {
+            Dictionary<string, object> msg = new Dictionary<string, object>();
+            msg["type"] = "diagnostic";
+            msg["timestamp"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            msg["event"] = ev;
+            msg["reason"] = reason ?? "";
+            msg["processName"] = processName ?? "";
+            msg["trigger"] = trigger ?? "none";
+            msg["strategy"] = strategy ?? "none";
+            msg["editability"] = editability ?? "unknown";
+            Emit(msg);
+        }
+
+        private void Emit(Dictionary<string, object> payload)
+        {
+            try
+            {
+                string line = _json.Serialize(payload);
+                lock (_stdoutLock)
+                {
+                    Console.Out.WriteLine(line);
+                    Console.Out.Flush();
+                }
+            }
+            catch { }
+        }
+
+        private void Shutdown()
+        {
+            if (_shuttingDown) return;
+            _shuttingDown = true;
+            try { _watchdogTimer.Stop(); } catch { }
+            HelperUtils.SafeDispose(_watchdogTimer);
+            try { _gestureTimer.Stop(); } catch { }
+            HelperUtils.SafeDispose(_gestureTimer);
+            try { _focusMonitorTimer.Stop(); } catch { }
+            HelperUtils.SafeDispose(_focusMonitorTimer);
+            try { if (_mouseHook != IntPtr.Zero) NativeMethods.UnhookWindowsHookEx(_mouseHook); } catch { }
+            try { if (_kbdHook != IntPtr.Zero) NativeMethods.UnhookWindowsHookEx(_kbdHook); } catch { }
+            _mouseHook = IntPtr.Zero;
+            _kbdHook = IntPtr.Zero;
+            try { if (_captureOverlay != null && !_captureOverlay.IsDisposed) _captureOverlay.Close(); } catch { }
+            HelperUtils.SafeDispose(ref _activeSnapshot);
+            HelperUtils.SafeDispose(_tts);
+            try { _pill.Close(); } catch { }
+            HelperUtils.SafeDispose(_pill);
+            try { _card.Close(); } catch { }
+            HelperUtils.SafeDispose(_card);
+            ExitThread();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                Shutdown();
+            }
+            base.Dispose(disposing);
+        }
+
+        private static string FormatHwnd(IntPtr hwnd)
+        {
+            return "0x" + hwnd.ToInt64().ToString("X");
+        }
+    }
+
+    internal static class Program
+    {
+        [STAThread]
+        public static int Main(string[] args)
+        {
+            Console.InputEncoding = Encoding.UTF8;
+            Console.OutputEncoding = new UTF8Encoding(false);
+
+            NativeMethods.EnablePerMonitorDpiAwareness();
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+            Application.ThreadException += delegate(object sender, ThreadExceptionEventArgs argsEx)
+            {
+                try { Console.Error.WriteLine("[ui-exception] " + (argsEx.Exception != null ? argsEx.Exception.Message : "unknown")); } catch { }
+            };
+            AppDomain.CurrentDomain.UnhandledException += delegate(object sender, UnhandledExceptionEventArgs argsEx)
+            {
+                try { Console.Error.WriteLine("[unhandled] " + Convert.ToString(argsEx.ExceptionObject)); } catch { }
+            };
+
+            int parentPid = 0;
+            uint obsidianPid = 0;
+            bool probeOnly = false;
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (args[i] == "--parent-pid" && i + 1 < args.Length)
+                {
+                    int.TryParse(args[++i], out parentPid);
+                }
+                else if (args[i] == "--obsidian-pid" && i + 1 < args.Length)
+                {
+                    uint.TryParse(args[++i], out obsidianPid);
+                }
+                else if (args[i] == "--check")
+                {
+                    probeOnly = true;
+                }
+            }
+
+            if (probeOnly)
+            {
+                using (TtsEngine tts = new TtsEngine())
+                {
+                    JavaScriptSerializer ser = new JavaScriptSerializer();
+                    Dictionary<string, object> info = new Dictionary<string, object>();
+                    info["ok"] = true;
+                    info["pid"] = Process.GetCurrentProcess().Id;
+                    info["voiceCount"] = tts.GetVoices().Count;
+                    info["locked"] = NativeMethods.IsWorkstationLocked();
+                    Console.Out.WriteLine(ser.Serialize(info));
+                }
+                return 0;
+            }
+
+            using (HelperHost host = new HelperHost(parentPid, obsidianPid))
+            {
+                Application.Run(host);
+            }
+            return 0;
+        }
+    }
+}

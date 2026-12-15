@@ -1,0 +1,10 @@
+{
+	"id": "selection-assistant",
+	"name": "Selection Assistant",
+	"version": "1.0.0",
+	"minAppVersion": "1.11.4",
+	"description": "Global Windows floating selection toolbar for streaming AI translation (with in-place replacement), summary, prompt optimization, offline neural TTS, and smart/scrolling screenshots.",
+	"author": "lambda9527-a11y",
+	"authorUrl": "https://github.com/lambda9527-a11y",
+	"isDesktopOnly": true
+}

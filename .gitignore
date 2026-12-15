@@ -1,0 +1,17 @@
+# Dependencies
+node_modules/
+
+# Build & local plugin runtime outputs
+dist/
+main.js
+data.json
+*.exe
+*.dll
+*.pdb
+
+# Environment & editor/OS files
+.env
+.env.*
+.DS_Store
+Thumbs.db
+*.log

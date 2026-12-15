@@ -1,0 +1,410 @@
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { FileSystemAdapter, type App } from "obsidian";
+import {
+	DEFAULT_SCREENSHOT_HOTKEY,
+	parseHotkeySpec,
+	resolveDefaultPicturesDir,
+	resolveEffectiveScreenshotDir,
+} from "./capture-paths.ts";
+import { QUICK_CARD_LANGUAGES } from "./languages.ts";
+import { resolveActiveSkinPreset } from "./skins.ts";
+import { resolveActiveSherpaPayload } from "./offline-tts.ts";
+import {
+	clampScale,
+	DEFAULT_SETTINGS,
+	DEFAULT_TERMINALS,
+	MAX_FONT_SCALE,
+	MAX_TOOLBAR_SCALE,
+	MIN_FONT_SCALE,
+	MIN_TOOLBAR_SCALE,
+	NdjsonLineParser,
+	normalizeHexColor,
+	normalizeProcessList,
+	normalizeToolbarOrder,
+} from "./policy.ts";
+import type {
+	HelperEvent,
+	SelectionAssistantSettings,
+	SelfTestResult,
+	SherpaRuntimeStatus,
+	VoiceInfo,
+} from "./types.ts";
+
+export type { SherpaRuntimeStatus } from "./types.ts";
+export type HelperState = "stopped" | "starting" | "running" | "error";
+
+export interface HelperStatusSnapshot {
+	state: HelperState;
+	pid: number | null;
+	mouseHookActive: boolean;
+	kbdHookActive: boolean;
+	voices: VoiceInfo[];
+	defaultPicturesDir: string;
+	lastError: string;
+	exePath: string;
+	lastSelfTest: SelfTestResult | null;
+	sherpaStatus: SherpaRuntimeStatus;
+}
+
+export interface HelperBridgeCallbacks {
+	onEvent: (ev: HelperEvent) => void;
+	onStatusChange: (status: HelperStatusSnapshot) => void;
+	onDiagnostic: (event: string, reason: string) => void;
+}
+
+const MAX_AUTO_RESTARTS = 3;
+const RESTART_BACKOFF_MS = [1000, 3000, 6000];
+
+export class HelperBridge {
+	private readonly app: App;
+	private readonly pluginId: string;
+	private readonly callbacks: HelperBridgeCallbacks;
+	private readonly parser = new NdjsonLineParser();
+
+	private proc: ChildProcessWithoutNullStreams | null = null;
+	private intentionalStop = false;
+	private restartAttempts = 0;
+	private restartTimer: ReturnType<typeof setTimeout> | null = null;
+	private latestSettings: SelectionAssistantSettings | null = null;
+	private latestTheme: "dark" | "light" = "dark";
+	private pendingFolderPickers = new Map<string, (dir: string | null) => void>();
+
+	private status: HelperStatusSnapshot = {
+		state: "stopped",
+		pid: null,
+		mouseHookActive: false,
+		kbdHookActive: false,
+		voices: [],
+		defaultPicturesDir: resolveDefaultPicturesDir(),
+		lastError: "",
+		exePath: "",
+		lastSelfTest: null,
+		sherpaStatus: {
+			ready: false,
+			loaded: false,
+			modelId: "",
+			numSpeakers: 0,
+			sampleRate: 0,
+			error: "",
+		},
+	};
+
+	constructor(app: App, pluginId: string, callbacks: HelperBridgeCallbacks) {
+		this.app = app;
+		this.pluginId = pluginId;
+		this.callbacks = callbacks;
+		this.status.exePath = this.resolveHelperPath();
+	}
+
+	getStatus(): HelperStatusSnapshot {
+		return {
+			...this.status,
+			voices: [...this.status.voices],
+			sherpaStatus: { ...this.status.sherpaStatus },
+		};
+	}
+
+	private resolveHelperPath(): string {
+		const adapter = this.app.vault.adapter;
+		if (!(adapter instanceof FileSystemAdapter)) return "";
+		return path.join(adapter.getBasePath(), this.app.vault.configDir, "plugins", this.pluginId, "selection-helper.exe");
+	}
+
+	start(settings: SelectionAssistantSettings, theme: "dark" | "light"): void {
+		this.latestSettings = settings;
+		this.latestTheme = theme;
+		this.intentionalStop = false;
+		this.clearRestartTimer();
+
+		if (process.platform !== "win32") {
+			this.updateStatus({
+				state: "error",
+				lastError: "全局划词助手目前仅支持 Windows 桌面版 Obsidian。",
+			});
+			return;
+		}
+
+		if (this.proc && !this.proc.killed) {
+			this.configure(settings, theme);
+			return;
+		}
+
+		const exePath = this.resolveHelperPath();
+		this.status.exePath = exePath;
+		if (!exePath || !existsSync(exePath)) {
+			this.markInactive("error", `找不到原生划词助手文件：${exePath || "(unknown)"}`);
+			this.callbacks.onDiagnostic("error", "helper-binary-missing");
+			return;
+		}
+
+		this.parser.reset();
+		this.updateStatus({ state: "starting", lastError: "", pid: null });
+
+		const obsidianMainPid = typeof process.ppid === "number" && process.ppid > 0 ? process.ppid : process.pid;
+		let child: ChildProcessWithoutNullStreams;
+		try {
+			child = spawn(exePath, ["--parent-pid", String(process.pid), "--obsidian-pid", String(obsidianMainPid)], {
+				windowsHide: true,
+				stdio: ["pipe", "pipe", "pipe"],
+			});
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			this.updateStatus({ state: "error", lastError: `启动 helper 失败：${msg}` });
+			this.callbacks.onDiagnostic("error", "helper-spawn-failed");
+			return;
+		}
+
+		this.proc = child;
+		child.stdout.setEncoding("utf8");
+		child.stderr.setEncoding("utf8");
+
+		child.stdout.on("data", (chunk: string) => {
+			for (const ev of this.parser.push(chunk)) {
+				this.handleHelperEvent(ev);
+			}
+		});
+
+		let stderrTail = "";
+		child.stderr.on("data", (chunk: string) => {
+			stderrTail = (stderrTail + chunk).slice(-400);
+		});
+
+		child.on("error", (err) => {
+			if (this.proc !== child) return;
+			this.proc = null;
+			this.markInactive("error", `helper 进程错误：${err.message}`);
+			this.callbacks.onDiagnostic("error", "helper-process-error");
+		});
+
+		child.on("exit", (code, signal) => {
+			if (this.proc !== child) return;
+			this.proc = null;
+			if (this.intentionalStop) {
+				this.markInactive("stopped");
+				return;
+			}
+			const detail = stderrTail.trim() || `exit code=${code ?? "null"} signal=${signal ?? "null"}`;
+			this.markInactive("error", `helper 意外退出 (${detail})`);
+			this.callbacks.onDiagnostic("error", `helper-exited:${code ?? "null"}`);
+			this.scheduleRestart();
+		});
+	}
+
+	restart(settings: SelectionAssistantSettings, theme: "dark" | "light"): void {
+		this.restartAttempts = 0;
+		this.stop();
+		this.intentionalStop = false;
+		this.restartTimer = setTimeout(() => {
+			this.restartTimer = null;
+			if (!this.intentionalStop) {
+				this.start(settings, theme);
+			}
+		}, 120);
+	}
+
+	stop(): void {
+		this.intentionalStop = true;
+		this.clearRestartTimer();
+		for (const resolve of this.pendingFolderPickers.values()) {
+			try {
+				resolve(null);
+			} catch {
+				// ignore
+			}
+		}
+		this.pendingFolderPickers.clear();
+		const child = this.proc;
+		this.proc = null;
+		if (child && child.exitCode === null && child.signalCode === null) {
+			try {
+				this.sendRaw(child, { type: "shutdown" });
+				child.stdin.end();
+			} catch {
+				// ignore broken pipe
+			}
+			setTimeout(() => {
+				if (child.exitCode === null && child.signalCode === null) {
+					try {
+						child.kill();
+					} catch {
+						// ignore
+					}
+				}
+			}, 600);
+		}
+		this.markInactive("stopped");
+	}
+
+	configure(settings: SelectionAssistantSettings, theme: "dark" | "light"): void {
+		this.latestSettings = settings;
+		this.latestTheme = theme;
+		const parsedHotkey = typeof settings.screenshotHotkey === "string" ? parseHotkeySpec(settings.screenshotHotkey) : null;
+		const hotkeySpec = parsedHotkey?.valid ? parsedHotkey : parseHotkeySpec(DEFAULT_SCREENSHOT_HOTKEY);
+		const effectiveDir = resolveEffectiveScreenshotDir(settings.screenshotSaveDir, this.status.defaultPicturesDir);
+		const activeSkin = resolveActiveSkinPreset(settings.skinCategory, settings.eastSkinId, settings.westSkinId);
+		const sherpaResolved = resolveActiveSherpaPayload(settings);
+		this.send({
+			type: "configure",
+			enabled: settings.enabled,
+			dragEnabled: settings.dragEnabled,
+			dblClickEnabled: settings.dblClickEnabled,
+			compatFallbackEnabled: settings.compatFallbackEnabled,
+			blacklist: normalizeProcessList(settings.blacklist),
+			terminals: DEFAULT_TERMINALS,
+			ttsVoice: settings.ttsVoice,
+			ttsRate: settings.ttsRate,
+			ttsVolume: settings.ttsVolume,
+			sherpaTts: sherpaResolved.payload,
+			toolbarScale: clampScale(settings.toolbarScale, MIN_TOOLBAR_SCALE, MAX_TOOLBAR_SCALE, DEFAULT_SETTINGS.toolbarScale),
+			translationFontScale: clampScale(
+				settings.translationFontScale,
+				MIN_FONT_SCALE,
+				MAX_FONT_SCALE,
+				DEFAULT_SETTINGS.translationFontScale,
+			),
+			toolbarFontBold: Boolean(settings.toolbarFontBold),
+			toolbarTextColor: normalizeHexColor(settings.toolbarTextColor),
+			toolbarOrder: normalizeToolbarOrder(settings.toolbarOrder),
+			skinId: activeSkin ? activeSkin.id : "default",
+			skinPalette: activeSkin ? activeSkin.colors : null,
+			screenshotSaveDir: effectiveDir,
+			screenshotWindowFocusEnabled: settings.screenshotWindowFocusEnabled,
+			screenshotHotkey: hotkeySpec.valid ? hotkeySpec.normalized : DEFAULT_SCREENSHOT_HOTKEY,
+			screenshotHotkeyCtrl: hotkeySpec.ctrl,
+			screenshotHotkeyAlt: hotkeySpec.alt,
+			screenshotHotkeyShift: hotkeySpec.shift,
+			screenshotHotkeyWin: hotkeySpec.win,
+			screenshotHotkeyVk: hotkeySpec.vk,
+			screenshotHotkeyDirectCapture: settings.screenshotHotkeyDirectCapture,
+			altRightClickToolbarEnabled: settings.altRightClickToolbarEnabled,
+			theme,
+			languages: QUICK_CARD_LANGUAGES.map((l) => ({ code: l.code, label: l.label })),
+		});
+	}
+
+	pickFolder(initialDir: string): Promise<string | null> {
+		const requestId = `pick-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+		return new Promise((resolve) => {
+			let settled = false;
+			const finish = (dir: string | null) => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				this.pendingFolderPickers.delete(requestId);
+				resolve(dir);
+			};
+			const timer = setTimeout(() => finish(null), 120_000);
+			this.pendingFolderPickers.set(requestId, finish);
+			const sent = this.send({ type: "pick_folder", requestId, initialDir });
+			if (!sent) {
+				finish(null);
+			}
+		});
+	}
+
+	send(payload: Record<string, unknown>): boolean {
+		if (!this.proc || this.proc.killed || !this.proc.stdin.writable) return false;
+		return this.sendRaw(this.proc, payload);
+	}
+
+	requestSelfTest(): boolean {
+		return this.send({ type: "self_test" });
+	}
+
+	unloadSherpa(): boolean {
+		return this.send({ type: "unload_sherpa" });
+	}
+
+	private sendRaw(child: ChildProcessWithoutNullStreams, payload: Record<string, unknown>): boolean {
+		try {
+			child.stdin.write(`${JSON.stringify(payload)}\n`, "utf8");
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	private handleHelperEvent(ev: HelperEvent): void {
+		switch (ev.type) {
+			case "ready": {
+				this.restartAttempts = 0;
+				const resolvedPics = resolveDefaultPicturesDir({ helperPicturesDir: ev.defaultPicturesDir });
+				this.updateStatus({
+					state: "running",
+					pid: ev.pid,
+					mouseHookActive: ev.mouseHookActive,
+					kbdHookActive: ev.kbdHookActive,
+					voices: Array.isArray(ev.voices) ? ev.voices : [],
+					defaultPicturesDir: resolvedPics,
+					lastError: "",
+				});
+				if (this.latestSettings) {
+					this.configure(this.latestSettings, this.latestTheme);
+				}
+				break;
+			}
+			case "self_test_result":
+				this.updateStatus({ lastSelfTest: ev });
+				break;
+			case "sherpa_status":
+				this.updateStatus({
+					sherpaStatus: {
+						ready: Boolean(ev.ready),
+						loaded: Boolean(ev.loaded),
+						modelId: ev.modelId ?? "",
+						numSpeakers: typeof ev.numSpeakers === "number" ? ev.numSpeakers : 0,
+						sampleRate: typeof ev.sampleRate === "number" ? ev.sampleRate : 0,
+						error: ev.error ?? "",
+					},
+				});
+				break;
+			case "folder_picked": {
+				const cb = this.pendingFolderPickers.get(ev.requestId);
+				this.pendingFolderPickers.delete(ev.requestId);
+				cb?.(ev.ok && ev.path ? ev.path : null);
+				break;
+			}
+		}
+		this.callbacks.onEvent(ev);
+	}
+
+	private scheduleRestart(): void {
+		if (this.intentionalStop || !this.latestSettings) return;
+		if (this.restartAttempts >= MAX_AUTO_RESTARTS) {
+			this.callbacks.onDiagnostic("error", "helper-restart-cap-reached");
+			return;
+		}
+		const delay = RESTART_BACKOFF_MS[this.restartAttempts] ?? 6000;
+		this.restartAttempts++;
+		this.clearRestartTimer();
+		this.restartTimer = setTimeout(() => {
+			if (!this.intentionalStop && this.latestSettings) {
+				this.start(this.latestSettings, this.latestTheme);
+			}
+		}, delay);
+	}
+
+	private clearRestartTimer(): void {
+		if (this.restartTimer) {
+			clearTimeout(this.restartTimer);
+			this.restartTimer = null;
+		}
+	}
+
+	private markInactive(state: "stopped" | "error", lastError?: string): void {
+		this.updateStatus({
+			state,
+			pid: null,
+			mouseHookActive: false,
+			kbdHookActive: false,
+			...(lastError !== undefined ? { lastError } : {}),
+		});
+	}
+
+	private updateStatus(patch: Partial<HelperStatusSnapshot>): void {
+		this.status = { ...this.status, ...patch };
+		this.callbacks.onStatusChange(this.getStatus());
+	}
+}

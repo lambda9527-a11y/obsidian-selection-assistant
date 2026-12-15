@@ -113,7 +113,7 @@ describe("storage path, mirror, and normalizers", () => {
 		assert.equal(linuxXdg, path.join("/home/demo/.xdg-data", "obsidian-selection-assistant", "tts"));
 
 		const tildeExpanded = resolveEffectiveTtsStorageDir("~/my-tts", { platform: "linux", homeDir: "/home/demo" });
-		assert.equal(tildeExpanded, "/home/demo/my-tts");
+		assert.equal(tildeExpanded, path.join("/home/demo", "my-tts"));
 	});
 
 	it("rewrites download mirrors safely and validates mirror schemes", () => {

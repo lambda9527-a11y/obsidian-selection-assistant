@@ -28,6 +28,7 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - run: npm test
       - run: npm run build:helper
       - name: Smoke-test helper executable
         shell: pwsh

@@ -148,6 +148,10 @@ namespace SelectionHelper
             {
                 HandlePillAction(tokenId, "translate");
             };
+            _pill.ExplainClicked += delegate(string tokenId)
+            {
+                HandlePillAction(tokenId, "explain");
+            };
             _pill.SummaryClicked += delegate(string tokenId)
             {
                 HandlePillAction(tokenId, "summary");
@@ -242,14 +246,18 @@ namespace SelectionHelper
         private bool IsOwnOverlayPoint(Point pt)
         {
             if (_pill.Visible && _pill.Bounds.Contains(pt)) return true;
+            if (_pill.IsPointInHoverPopup(pt)) return true;
             if (_card.Visible && _card.Bounds.Contains(pt)) return true;
             if (_card.IsPointInSpeakMenu(pt)) return true;
             NativeMethods.POINT npt = new NativeMethods.POINT { X = pt.X, Y = pt.Y };
             IntPtr hit = NativeMethods.WindowFromPoint(npt);
             if (hit == IntPtr.Zero) return false;
             IntPtr root = NativeMethods.GetAncestor(hit, NativeMethods.GA_ROOT);
+            IntPtr hoverHwnd = _pill.HoverPopupHandle;
             IntPtr menuHwnd = _card.SpeakMenuHandle;
-            return root == _pill.Handle || root == _card.Handle || (menuHwnd != IntPtr.Zero && (root == menuHwnd || hit == menuHwnd)) ||
+            return root == _pill.Handle || root == _card.Handle ||
+                   (hoverHwnd != IntPtr.Zero && (root == hoverHwnd || hit == hoverHwnd)) ||
+                   (menuHwnd != IntPtr.Zero && (root == menuHwnd || hit == menuHwnd)) ||
                    hit == _pill.Handle || hit == _card.Handle;
         }
 
@@ -379,11 +387,16 @@ namespace SelectionHelper
             if (msg == NativeMethods.WM_MOUSEWHEEL || msg == NativeMethods.WM_MOUSEHWHEEL)
             {
                 if (_pill.IsDragging) return;
-                if (_card.Visible && !IsOwnOverlayPoint(pt))
+                bool outsideOverlay = !IsOwnOverlayPoint(pt);
+                if (outsideOverlay)
+                {
+                    _pill.CloseHoverPopup();
+                }
+                if (_card.Visible && outsideOverlay)
                 {
                     _card.CloseSpeakMenu();
                 }
-                if (!_previewMode && _pill.Visible && !IsOwnOverlayPoint(pt))
+                if (!_previewMode && _pill.Visible && outsideOverlay)
                 {
                     _pill.Hide();
                     _engine.InvalidateActiveToken();
@@ -505,7 +518,8 @@ namespace SelectionHelper
             if (g == null || !_config.Enabled || _previewMode || _shuttingDown) return;
 
             IntPtr fgHwnd = NativeMethods.GetForegroundWindow();
-            if (fgHwnd == IntPtr.Zero || fgHwnd == _pill.Handle || fgHwnd == _card.Handle) return;
+            IntPtr hoverHwnd = _pill.HoverPopupHandle;
+            if (fgHwnd == IntPtr.Zero || fgHwnd == _pill.Handle || fgHwnd == _card.Handle || (hoverHwnd != IntPtr.Zero && fgHwnd == hoverHwnd)) return;
             uint fgPid;
             string procName = NativeMethods.GetProcessNameForWindow(fgHwnd, out fgPid);
 
@@ -611,6 +625,7 @@ namespace SelectionHelper
             }
             else
             {
+                _pill.ClearPendingHoverCopyTarget();
                 EmitDiagnostic("copy", "clipboard-busy", processName, trigger, strategy, editability);
             }
         }
@@ -687,6 +702,7 @@ namespace SelectionHelper
             }
 
             bool isCardAction = string.Equals(action, "translate", StringComparison.Ordinal) ||
+                                string.Equals(action, "explain", StringComparison.Ordinal) ||
                                 string.Equals(action, "summary", StringComparison.Ordinal) ||
                                 string.Equals(action, "optimize_prompt", StringComparison.Ordinal);
 
@@ -861,11 +877,13 @@ namespace SelectionHelper
                 }
                 _cancelFocusGraceUntilTick = 0;
             }
+            IntPtr hoverHwnd = _pill.HoverPopupHandle;
             IntPtr menuHwnd = _card.SpeakMenuHandle;
             if (_overlaySourceHwnd != IntPtr.Zero &&
                 fg != _overlaySourceHwnd &&
                 fg != _pill.Handle &&
                 fg != _card.Handle &&
+                (hoverHwnd == IntPtr.Zero || fg != hoverHwnd) &&
                 (menuHwnd == IntPtr.Zero || fg != menuHwnd))
             {
                 DismissAll("window-switched");
@@ -937,12 +955,18 @@ namespace SelectionHelper
 
             // Preserve Toolbar state so cancelling screenshot restores it seamlessly.
             _preCapturePillSnapshot = _pill.CaptureRestoreSnapshot();
+            _pill.CloseHoverPopup();
             if (_pill.Visible) _pill.Hide();
             _card.ClearVolatileSourceAndHide();
             _tts.Stop();
 
             HashSet<IntPtr> excluded = new HashSet<IntPtr>();
-            if (_pill != null && !_pill.IsDisposed) excluded.Add(_pill.Handle);
+            if (_pill != null && !_pill.IsDisposed)
+            {
+                excluded.Add(_pill.Handle);
+                IntPtr hh = _pill.HoverPopupHandle;
+                if (hh != IntPtr.Zero) excluded.Add(hh);
+            }
             if (_card != null && !_card.IsDisposed)
             {
                 excluded.Add(_card.Handle);
@@ -1173,6 +1197,7 @@ namespace SelectionHelper
             _draggedCardToken = "";
             _draggedCardAnchor = Rectangle.Empty;
             string activeCardToken = _card.Visible ? _card.ActiveTokenId : "";
+            _pill.CloseHoverPopup();
             if (_pill.Visible) _pill.Hide();
             _card.ClearVolatileSourceAndHide();
             _tts.Stop();
@@ -1541,6 +1566,15 @@ namespace SelectionHelper
                 List<string> rawOrder = HelperUtils.GetStringList(cmd["toolbarOrder"]);
                 _config.ToolbarOrder = ActionPillForm.NormalizeButtonOrder(rawOrder);
             }
+            _config.ToolbarHoverEnabled = HelperUtils.GetBool(cmd, "toolbarHoverEnabled", _config.ToolbarHoverEnabled);
+            if (cmd.ContainsKey("toolbarHoverMap"))
+            {
+                Dictionary<string, object> rawHoverMap = cmd["toolbarHoverMap"] as Dictionary<string, object>;
+                if (rawHoverMap != null)
+                {
+                    _config.ToolbarHoverMap = ActionPillForm.NormalizeHoverMap(rawHoverMap);
+                }
+            }
             _config.ScreenshotSaveDir = HelperUtils.GetString(cmd, "screenshotSaveDir", _config.ScreenshotSaveDir);
             _config.ScreenshotWindowFocusEnabled = HelperUtils.GetBool(cmd, "screenshotWindowFocusEnabled", _config.ScreenshotWindowFocusEnabled);
             _config.ScreenshotHotkey = HelperUtils.GetString(cmd, "screenshotHotkey", _config.ScreenshotHotkey);
@@ -1581,6 +1615,7 @@ namespace SelectionHelper
 
             _pill.ApplyScale(_config.ToolbarScale);
             _pill.ApplyButtonOrder(_config.ToolbarOrder);
+            _pill.ApplyHoverConfig(_config.ToolbarHoverEnabled, _config.ToolbarHoverMap);
             _card.ApplyScale(_config.ToolbarScale, _config.TranslationFontScale);
             ThemePalette activePalette = _config.ActivePalette ?? ThemePalette.ForTheme(_config.Theme);
             _pill.ApplyPalette(activePalette);
@@ -1654,6 +1689,7 @@ namespace SelectionHelper
         private void PositionPreviewPillRelativeToCard()
         {
             if (!_previewMode || !_pill.Visible || !_card.Visible) return;
+            _pill.CloseHoverPopup();
             Rectangle wa = Screen.FromPoint(_card.Location).WorkingArea;
             int pillX = Math.Max(wa.Left + 8, Math.Min(wa.Right - _pill.Width - 8, _card.Left));
             int pillY = _card.Top - _pill.Height - 10;

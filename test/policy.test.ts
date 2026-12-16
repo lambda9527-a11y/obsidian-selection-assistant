@@ -6,6 +6,7 @@ import {
 	DEFAULT_BLACKLIST,
 	DEFAULT_SETTINGS,
 	DEFAULT_TERMINALS,
+	DEFAULT_TOOLBAR_HOVER_MAP,
 	DEFAULT_TOOLBAR_ORDER,
 	DiagnosticBuffer,
 	isProcessInList,
@@ -18,7 +19,10 @@ import {
 	normalizeHexColor,
 	normalizeProcessList,
 	normalizeProcessName,
+	normalizeToolbarHoverMap,
 	normalizeToolbarOrder,
+	resolveToolbarLayout,
+	TOOLBAR_LAYOUT_VERSION,
 } from "../src/policy.ts";
 
 describe("process name normalization and matching", () => {
@@ -286,29 +290,42 @@ describe("DEFAULT_SETTINGS", () => {
 		assert.equal(DEFAULT_SETTINGS.toolbarFontBold, true);
 		assert.equal(DEFAULT_SETTINGS.toolbarTextColor, "");
 		assert.equal(MAX_VISIBLE_TOOLBAR_BUTTONS, 4);
+		assert.equal(TOOLBAR_LAYOUT_VERSION, 2);
+		assert.equal(DEFAULT_TOOLBAR_ORDER.length, 7);
+		assert.equal(DEFAULT_TOOLBAR_ORDER[3], "explain");
 		assert.deepEqual(DEFAULT_SETTINGS.toolbarOrder, [
 			"translate",
-			"summary",
-			"optimize_prompt",
-			"speak",
 			"copy",
 			"screenshot",
+			"explain",
+			"speak",
+			"summary",
+			"optimize_prompt",
 		]);
+		assert.equal(DEFAULT_SETTINGS.toolbarHoverEnabled, true);
+		assert.deepEqual(DEFAULT_SETTINGS.toolbarHoverMap, {
+			translate: "speak",
+			explain: "summary",
+			copy: "optimize_prompt",
+		});
+		assert.equal(DEFAULT_SETTINGS.toolbarLayoutVersion, TOOLBAR_LAYOUT_VERSION);
+		assert.equal(DEFAULT_SETTINGS.wordDictionaryCardEnabled, true);
 	});
 });
 
 describe("normalizeToolbarOrder", () => {
 	it("preserves valid custom permutations and fills missing/invalid entries deterministically", () => {
 		assert.deepEqual(
-			normalizeToolbarOrder(["copy", "optimize_prompt", "screenshot", "translate", "summary", "speak"]),
-			["copy", "optimize_prompt", "screenshot", "translate", "summary", "speak"],
+			normalizeToolbarOrder(["copy", "optimize_prompt", "screenshot", "translate", "explain", "summary", "speak"]),
+			["copy", "optimize_prompt", "screenshot", "translate", "explain", "summary", "speak"],
 		);
-		// Legacy 4-button saved order preserves order and appends newly introduced summary & optimize_prompt
+		// Legacy 4-button saved order preserves order and appends newly introduced explain, summary & optimize_prompt
 		assert.deepEqual(normalizeToolbarOrder(["copy", "screenshot", "translate", "speak"]), [
 			"copy",
 			"screenshot",
 			"translate",
 			"speak",
+			"explain",
 			"summary",
 			"optimize_prompt",
 		]);
@@ -316,13 +333,108 @@ describe("normalizeToolbarOrder", () => {
 			"copy",
 			"screenshot",
 			"translate",
+			"explain",
+			"speak",
 			"summary",
 			"optimize_prompt",
-			"speak",
 		]);
 		assert.deepEqual(normalizeToolbarOrder([]), [...DEFAULT_TOOLBAR_ORDER]);
 		assert.deepEqual(normalizeToolbarOrder(null), [...DEFAULT_TOOLBAR_ORDER]);
 		assert.deepEqual(normalizeToolbarOrder("copy"), [...DEFAULT_TOOLBAR_ORDER]);
+	});
+});
+
+describe("normalizeToolbarHoverMap & resolveToolbarLayout", () => {
+	it("normalizes valid hover pairs, rejects self-pairing and invalid IDs, and preserves empty maps", () => {
+		assert.deepEqual(DEFAULT_TOOLBAR_HOVER_MAP, {
+			translate: "speak",
+			explain: "summary",
+			copy: "optimize_prompt",
+		});
+
+		assert.deepEqual(
+			normalizeToolbarHoverMap({
+				" Translate ": " SPEAK ",
+				explain: "summary",
+				copy: "copy", // self-pairing rejected
+				screenshot: "unknown_btn", // unknown value rejected
+				unknown_key: "speak", // unknown key rejected
+				speak: "", // empty value rejected
+				summary: null, // non-string rejected
+				optimize_prompt: 123, // non-string rejected
+			}),
+			{
+				translate: "speak",
+				explain: "summary",
+			},
+		);
+
+		assert.deepEqual(normalizeToolbarHoverMap({}), {});
+		assert.deepEqual(normalizeToolbarHoverMap(null), {});
+		assert.deepEqual(normalizeToolbarHoverMap(["translate", "speak"]), {});
+		assert.deepEqual(normalizeToolbarHoverMap("translate"), {});
+	});
+
+	it("migrates legacy saved configs once to v2 defaults and strictly preserves v2+ user customizations", () => {
+		// Fresh install (null) -> v2 defaults, not marked migrated
+		const fresh = resolveToolbarLayout(null);
+		assert.equal(fresh.migrated, false);
+		assert.equal(fresh.toolbarLayoutVersion, TOOLBAR_LAYOUT_VERSION);
+		assert.deepEqual(fresh.toolbarOrder, [...DEFAULT_TOOLBAR_ORDER]);
+		assert.equal(fresh.toolbarHoverEnabled, true);
+		assert.deepEqual(fresh.toolbarHoverMap, { ...DEFAULT_TOOLBAR_HOVER_MAP });
+
+		// Legacy saved settings without toolbarLayoutVersion -> one-time migration to v2 defaults
+		const legacyNoVersion = resolveToolbarLayout({
+			toolbarOrder: ["speak", "copy", "translate", "screenshot"],
+		});
+		assert.equal(legacyNoVersion.migrated, true);
+		assert.equal(legacyNoVersion.toolbarLayoutVersion, TOOLBAR_LAYOUT_VERSION);
+		assert.deepEqual(legacyNoVersion.toolbarOrder, [...DEFAULT_TOOLBAR_ORDER]);
+		assert.equal(legacyNoVersion.toolbarHoverEnabled, true);
+		assert.deepEqual(legacyNoVersion.toolbarHoverMap, { ...DEFAULT_TOOLBAR_HOVER_MAP });
+
+		// Legacy v1 config -> migrated
+		const legacyV1 = resolveToolbarLayout({
+			toolbarLayoutVersion: 1,
+			toolbarOrder: ["summary", "translate"],
+			toolbarHoverEnabled: false,
+			toolbarHoverMap: {},
+		});
+		assert.equal(legacyV1.migrated, true);
+		assert.equal(legacyV1.toolbarLayoutVersion, TOOLBAR_LAYOUT_VERSION);
+		assert.deepEqual(legacyV1.toolbarOrder, [...DEFAULT_TOOLBAR_ORDER]);
+		assert.equal(legacyV1.toolbarHoverEnabled, true);
+		assert.deepEqual(legacyV1.toolbarHoverMap, { ...DEFAULT_TOOLBAR_HOVER_MAP });
+
+		// Already v2 with user customizations including cleared {} hover map and hover disabled
+		const v2Custom = resolveToolbarLayout({
+			toolbarLayoutVersion: 2,
+			toolbarOrder: ["copy", "translate", "explain", "screenshot", "summary", "speak", "optimize_prompt"],
+			toolbarHoverEnabled: false,
+			toolbarHoverMap: {},
+		});
+		assert.equal(v2Custom.migrated, false);
+		assert.equal(v2Custom.toolbarLayoutVersion, 2);
+		assert.deepEqual(v2Custom.toolbarOrder, [
+			"copy",
+			"translate",
+			"explain",
+			"screenshot",
+			"summary",
+			"speak",
+			"optimize_prompt",
+		]);
+		assert.equal(v2Custom.toolbarHoverEnabled, false);
+		assert.deepEqual(v2Custom.toolbarHoverMap, {});
+
+		// Already v2 with toolbarHoverMap omitted (undefined) -> defaults to DEFAULT_TOOLBAR_HOVER_MAP
+		const v2DefaultHover = resolveToolbarLayout({
+			toolbarLayoutVersion: 2,
+			toolbarOrder: ["translate", "copy"],
+		});
+		assert.equal(v2DefaultHover.migrated, false);
+		assert.deepEqual(v2DefaultHover.toolbarHoverMap, { ...DEFAULT_TOOLBAR_HOVER_MAP });
 	});
 });
 

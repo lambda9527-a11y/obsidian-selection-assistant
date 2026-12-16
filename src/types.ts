@@ -4,8 +4,9 @@ export type ApiFormat = "anthropic" | "openai";
 export type ReasoningEffort = "none" | "low" | "default";
 export type Editability = "editable" | "readonly" | "unknown";
 export type TriggerKind = "drag" | "dblclick" | "hotkey" | "alt_right_click" | "none";
-export type ToolbarButtonId = "translate" | "summary" | "optimize_prompt" | "speak" | "copy" | "screenshot";
-export type CardActionMode = "translate" | "summary" | "optimize_prompt";
+export type ToolbarButtonId = "translate" | "copy" | "screenshot" | "explain" | "speak" | "summary" | "optimize_prompt";
+export type CardActionMode = "translate" | "summary" | "optimize_prompt" | "explain";
+export type ToolbarHoverMap = Partial<Record<ToolbarButtonId, ToolbarButtonId>>;
 export type TtsEngineMode = "system" | "sherpa";
 export type SherpaModelFamily = "kokoro" | "vits" | "matcha" | "kitten";
 
@@ -65,6 +66,7 @@ export interface SelectionAssistantSettings {
 	primaryTargetLanguage: string;
 	secondaryTargetLanguage: string;
 	translationCustomPrompt: string;
+	wordDictionaryCardEnabled: boolean;
 	enabledSkillPaths: string[];
 	extraSkillPaths: string[];
 	customTranslationSkills: CustomTranslationSkill[];
@@ -83,6 +85,9 @@ export interface SelectionAssistantSettings {
 	toolbarFontBold: boolean;
 	toolbarTextColor: string;
 	toolbarOrder: ToolbarButtonId[];
+	toolbarHoverEnabled: boolean;
+	toolbarHoverMap: ToolbarHoverMap;
+	toolbarLayoutVersion: number;
 	skinCategory: SkinCategory;
 	eastSkinId: string;
 	westSkinId: string;

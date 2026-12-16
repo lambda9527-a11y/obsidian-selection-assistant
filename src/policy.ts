@@ -5,6 +5,7 @@ import type {
 	HelperEvent,
 	SelectionAssistantSettings,
 	ToolbarButtonId,
+	ToolbarHoverMap,
 	TriggerKind,
 	TtsEngineMode,
 } from "./types.ts";
@@ -58,14 +59,21 @@ export const MAX_TOOLBAR_SCALE = 160;
 export const MIN_FONT_SCALE = 80;
 export const MAX_FONT_SCALE = 180;
 export const MAX_VISIBLE_TOOLBAR_BUTTONS = 4;
+export const TOOLBAR_LAYOUT_VERSION = 2;
 export const DEFAULT_TOOLBAR_ORDER: readonly ToolbarButtonId[] = [
 	"translate",
-	"summary",
-	"optimize_prompt",
-	"speak",
 	"copy",
 	"screenshot",
+	"explain",
+	"speak",
+	"summary",
+	"optimize_prompt",
 ];
+export const DEFAULT_TOOLBAR_HOVER_MAP: Readonly<ToolbarHoverMap> = {
+	translate: "speak",
+	explain: "summary",
+	copy: "optimize_prompt",
+};
 const TOOLBAR_BUTTON_SET = new Set<string>(DEFAULT_TOOLBAR_ORDER);
 const VALID_TRIGGERS = new Set<TriggerKind>(["drag", "dblclick", "hotkey", "alt_right_click"]);
 
@@ -89,6 +97,77 @@ export function normalizeToolbarOrder(value: unknown): ToolbarButtonId[] {
 		}
 	}
 	return out;
+}
+
+export function normalizeToolbarHoverMap(raw: unknown): ToolbarHoverMap {
+	const out: ToolbarHoverMap = {};
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+	for (const [rawKey, rawVal] of Object.entries(raw as Record<string, unknown>)) {
+		if (typeof rawVal !== "string") continue;
+		const key = rawKey.trim().toLowerCase() as ToolbarButtonId;
+		const val = rawVal.trim().toLowerCase() as ToolbarButtonId;
+		if (!TOOLBAR_BUTTON_SET.has(key) || !TOOLBAR_BUTTON_SET.has(val)) continue;
+		if (key === val) continue;
+		out[key] = val;
+	}
+	return out;
+}
+
+export interface ResolvedToolbarLayout {
+	toolbarOrder: ToolbarButtonId[];
+	toolbarHoverEnabled: boolean;
+	toolbarHoverMap: ToolbarHoverMap;
+	toolbarLayoutVersion: number;
+	migrated: boolean;
+}
+
+export function resolveToolbarLayout(
+	saved:
+		| Partial<
+				Pick<
+					SelectionAssistantSettings,
+					"toolbarOrder" | "toolbarHoverEnabled" | "toolbarHoverMap" | "toolbarLayoutVersion"
+				>
+		  >
+		| null
+		| undefined,
+): ResolvedToolbarLayout {
+	if (saved == null) {
+		return {
+			toolbarOrder: [...DEFAULT_TOOLBAR_ORDER],
+			toolbarHoverEnabled: true,
+			toolbarHoverMap: { ...DEFAULT_TOOLBAR_HOVER_MAP },
+			toolbarLayoutVersion: TOOLBAR_LAYOUT_VERSION,
+			migrated: false,
+		};
+	}
+
+	const savedVersion = saved.toolbarLayoutVersion;
+	const isLegacy =
+		typeof savedVersion !== "number" ||
+		!Number.isFinite(savedVersion) ||
+		savedVersion < TOOLBAR_LAYOUT_VERSION;
+
+	if (isLegacy) {
+		return {
+			toolbarOrder: [...DEFAULT_TOOLBAR_ORDER],
+			toolbarHoverEnabled: true,
+			toolbarHoverMap: { ...DEFAULT_TOOLBAR_HOVER_MAP },
+			toolbarLayoutVersion: TOOLBAR_LAYOUT_VERSION,
+			migrated: true,
+		};
+	}
+
+	return {
+		toolbarOrder: normalizeToolbarOrder(saved.toolbarOrder),
+		toolbarHoverEnabled: typeof saved.toolbarHoverEnabled === "boolean" ? saved.toolbarHoverEnabled : true,
+		toolbarHoverMap:
+			saved.toolbarHoverMap === undefined
+				? { ...DEFAULT_TOOLBAR_HOVER_MAP }
+				: normalizeToolbarHoverMap(saved.toolbarHoverMap),
+		toolbarLayoutVersion: Math.trunc(savedVersion),
+		migrated: false,
+	};
 }
 
 export function clampScale(value: unknown, min: number, max: number, fallback: number): number {
@@ -136,6 +215,7 @@ export const DEFAULT_SETTINGS: SelectionAssistantSettings = {
 	primaryTargetLanguage: "zh-Hans",
 	secondaryTargetLanguage: "en",
 	translationCustomPrompt: DEFAULT_TRANSLATION_CUSTOM_PROMPT,
+	wordDictionaryCardEnabled: true,
 	enabledSkillPaths: [],
 	extraSkillPaths: [],
 	customTranslationSkills: [],
@@ -154,6 +234,9 @@ export const DEFAULT_SETTINGS: SelectionAssistantSettings = {
 	toolbarFontBold: true,
 	toolbarTextColor: "",
 	toolbarOrder: [...DEFAULT_TOOLBAR_ORDER],
+	toolbarHoverEnabled: true,
+	toolbarHoverMap: { ...DEFAULT_TOOLBAR_HOVER_MAP },
+	toolbarLayoutVersion: TOOLBAR_LAYOUT_VERSION,
 	skinCategory: "default",
 	eastSkinId: DEFAULT_EAST_SKIN_ID,
 	westSkinId: DEFAULT_WEST_SKIN_ID,

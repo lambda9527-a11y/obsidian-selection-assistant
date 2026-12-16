@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Globalization;
+using System.Text;
 using System.Windows.Forms;
 
 namespace SelectionHelper
@@ -458,9 +459,13 @@ namespace SelectionHelper
         private bool _hovered;
         private bool _pressed;
         private bool _isPrimary;
+        private bool _hasHoverIndicator;
+        private Color _hoverIndicatorColor = Color.Empty;
         private Color _normalBg;
         private Color _hoverBg;
         private Color _normalFg;
+
+        public bool HasHoverSubAction { get { return _hasHoverIndicator; } }
 
         public PillButton()
         {
@@ -489,6 +494,24 @@ namespace SelectionHelper
             ForeColor = fg;
             BackColor = Color.Transparent;
             Invalidate();
+        }
+
+        public void SetHasHoverIndicator(bool hasIndicator, Color indicatorColor)
+        {
+            if (_hasHoverIndicator == hasIndicator && _hoverIndicatorColor.ToArgb() == indicatorColor.ToArgb()) return;
+            _hasHoverIndicator = hasIndicator;
+            _hoverIndicatorColor = indicatorColor;
+            Invalidate();
+        }
+
+        public void ResetHoverVisual()
+        {
+            if (_hovered || _pressed)
+            {
+                _hovered = false;
+                _pressed = false;
+                Invalidate();
+            }
         }
 
         protected override void OnMouseEnter(EventArgs e)
@@ -590,6 +613,20 @@ namespace SelectionHelper
             Color fg = Enabled ? _normalFg : Color.FromArgb(120, _normalFg);
             Rectangle textRect = _pressed ? new Rectangle(0, 1, Width, Height) : new Rectangle(0, 0, Width, Height);
             TextRenderer.DrawText(e.Graphics, Text, Font, textRect, fg, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+
+            if (_hasHoverIndicator && Enabled && Width >= 18 && Height >= 16)
+            {
+                Color baseInd = _isPrimary ? _normalFg : (_hoverIndicatorColor.IsEmpty ? _normalFg : _hoverIndicatorColor);
+                int alpha = _hovered ? 225 : 140;
+                Color indColor = Color.FromArgb(alpha, baseInd.R, baseInd.G, baseInd.B);
+                float dot = Math.Max(3f, Math.Min(4f, Height * 0.13f));
+                float dx = (Width - dot) / 2f;
+                float dy = Math.Max(1.5f, Height * 0.06f);
+                using (SolidBrush indBrush = new SolidBrush(indColor))
+                {
+                    e.Graphics.FillEllipse(indBrush, dx, dy, dot, dot);
+                }
+            }
         }
     }
 
@@ -685,8 +722,168 @@ namespace SelectionHelper
     }
 
     /// <summary>
+    /// Non-activating single-action hover sub-popup anchored above (or below) a primary toolbar button at 90% size.
+    /// </summary>
+    internal sealed class HoverSubActionForm : NonActivatingOverlayForm
+    {
+        private readonly PillButton _actionBtn;
+        private Font _uiFont;
+        private ThemePalette _palette;
+        private Color _effectiveTextColor;
+        private string _actionId = "";
+        private string _normalLabel = "";
+        private bool _speaking;
+        private bool _copiedFeedback;
+        private int _appliedBtnW = -1;
+        private int _appliedBtnH = -1;
+        private int _appliedPad = -1;
+        private float _appliedFontPt = -1f;
+        private bool _appliedFontBold = true;
+
+        public event Action<string> ActionClicked;
+
+        public string ActionId { get { return _actionId; } }
+
+        public HoverSubActionForm(string theme)
+        {
+            _palette = ThemePalette.ForTheme(theme);
+            _effectiveTextColor = _palette.TextPrimary;
+            BackColor = _palette.SurfaceAlt;
+            _uiFont = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Bold, GraphicsUnit.Point);
+
+            _actionBtn = new PillButton();
+            _actionBtn.Font = _uiFont;
+            _actionBtn.Click += delegate
+            {
+                if (string.IsNullOrEmpty(_actionId)) return;
+                Action<string> hnd = ActionClicked;
+                if (hnd != null) hnd(_actionId);
+            };
+            Controls.Add(_actionBtn);
+
+            ApplyMetrics(68, 28, 4, 9.5f, true);
+            ApplyPalette(_palette, _effectiveTextColor);
+        }
+
+        public void ApplyMetrics(int primaryBtnW, int primaryBtnH, int primaryPad, float primaryFontPt, bool fontBold)
+        {
+            int hoverBtnW = Math.Max(44, (int)Math.Round(primaryBtnW * 0.90f));
+            int hoverBtnH = Math.Max(20, (int)Math.Round(primaryBtnH * 0.90f));
+            int hoverPad = Math.Max(2, (int)Math.Round(primaryPad * 0.90f));
+            float hoverFontPt = (float)Math.Round(Math.Max(7.0f, primaryFontPt * 0.90f), 1);
+
+            if (_appliedBtnW == hoverBtnW &&
+                _appliedBtnH == hoverBtnH &&
+                _appliedPad == hoverPad &&
+                Math.Abs(_appliedFontPt - hoverFontPt) < 0.05f &&
+                _appliedFontBold == fontBold)
+            {
+                return;
+            }
+
+            _appliedBtnW = hoverBtnW;
+            _appliedBtnH = hoverBtnH;
+            _appliedPad = hoverPad;
+            _appliedFontPt = hoverFontPt;
+            _appliedFontBold = fontBold;
+
+            Font oldFont;
+            FontStyle style = fontBold ? FontStyle.Bold : FontStyle.Regular;
+            Font newFont = UpdateFontIfChanged(_uiFont, hoverFontPt, style, out oldFont);
+            _uiFont = newFont;
+            _actionBtn.Font = newFont;
+
+            Size = new Size(hoverBtnW + hoverPad * 2, hoverBtnH + hoverPad * 2);
+            _actionBtn.Bounds = new Rectangle(hoverPad, hoverPad, hoverBtnW, hoverBtnH);
+
+            SafeDisposeFont(oldFont);
+            ResizeNoActivateIfVisible();
+        }
+
+        public void ApplyPalette(ThemePalette palette, Color effectiveTextColor)
+        {
+            _palette = palette ?? ThemePalette.ForTheme("dark");
+            _effectiveTextColor = effectiveTextColor.IsEmpty ? _palette.TextPrimary : effectiveTextColor;
+            BackColor = _palette.SurfaceAlt;
+            UpdateElevatedFrameBorder(_palette.Divider);
+            UpdateButtonVisual();
+            Invalidate();
+        }
+
+        public void ConfigureAction(string actionId, string normalLabel, bool enabled, bool speaking, bool copiedFeedback)
+        {
+            _actionId = actionId ?? "";
+            _normalLabel = normalLabel ?? "";
+            _actionBtn.Enabled = enabled;
+            _speaking = speaking;
+            _copiedFeedback = copiedFeedback;
+            UpdateButtonVisual();
+        }
+
+        public void UpdateVisualState(bool enabled, bool speaking, bool copiedFeedback)
+        {
+            _actionBtn.Enabled = enabled;
+            _speaking = speaking;
+            _copiedFeedback = copiedFeedback;
+            UpdateButtonVisual();
+        }
+
+        private void UpdateButtonVisual()
+        {
+            if (string.Equals(_actionId, "speak", StringComparison.Ordinal) && _speaking)
+            {
+                _actionBtn.Text = "■ 停止";
+                _actionBtn.StyleColors(_palette.DangerBg, _palette.DangerBg, _palette.DangerText, true);
+            }
+            else if (string.Equals(_actionId, "copy", StringComparison.Ordinal) && _copiedFeedback)
+            {
+                _actionBtn.Text = "✓ 已复制";
+                _actionBtn.StyleColors(_palette.AccentBg, _palette.AccentHoverBg, _palette.AccentText, true);
+            }
+            else
+            {
+                _actionBtn.Text = _normalLabel;
+                _actionBtn.StyleColors(Color.Transparent, _palette.HoverBg, _effectiveTextColor, false);
+            }
+        }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            if (!Visible)
+            {
+                _actionBtn.ResetHoverVisual();
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                SafeDisposeFont(_uiFont);
+            }
+            base.Dispose(disposing);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            if (ClientSize.Width <= 2 || ClientSize.Height <= 2 || _palette == null) return;
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle full = new Rectangle(0, 0, ClientSize.Width, ClientSize.Height);
+            using (LinearGradientBrush grad = new LinearGradientBrush(full, _palette.Surface, _palette.SurfaceAlt, LinearGradientMode.Vertical))
+            {
+                e.Graphics.FillRectangle(grad, full);
+            }
+            using (Pen borderPen = new Pen(_palette.Divider, 1f))
+            {
+                e.Graphics.DrawRectangle(borderPen, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
+            }
+        }
+    }
+
+    /// <summary>
     /// Draggable floating selection toolbar supporting:
-    /// - Text mode: Drag Grip | first 4 ordered actions | Expand/Collapse toggle (» / «) when >4 actions
+    /// - Text mode: Drag Grip | first 4 ordered actions (with optional 90% hover sub-actions) | Expand/Collapse toggle (» / «) when >4 actions
     /// - Contextless / Video mode: Drag Grip | Screenshot (auto-hiding text-dependent buttons)
     /// Supports both dedicated grip dragging and threshold dragging anywhere on the bar without stealing focus.
     /// </summary>
@@ -697,18 +894,23 @@ namespace SelectionHelper
         private readonly DragGripControl _dragGrip;
         private readonly Panel _gripDiv;
         private readonly PillButton _translateBtn;
-        private readonly PillButton _summaryBtn;
-        private readonly PillButton _optimizePromptBtn;
-        private readonly PillButton _speakBtn;
         private readonly PillButton _copyBtn;
         private readonly PillButton _screenshotBtn;
+        private readonly PillButton _explainBtn;
+        private readonly PillButton _speakBtn;
+        private readonly PillButton _summaryBtn;
+        private readonly PillButton _optimizePromptBtn;
         private readonly Panel _expandDiv;
         private readonly PillButton _expandBtn;
         private readonly PillButton[] _allButtons;
         private readonly Dictionary<string, PillButton> _buttonsById;
+        private readonly Dictionary<string, string> _buttonDefaultTooltips;
         private readonly Panel[] _divs;
         private readonly ToolTip _toolTip;
         private readonly System.Windows.Forms.Timer _copyFeedbackTimer;
+        private readonly HoverSubActionForm _hoverPopup;
+        private readonly System.Windows.Forms.Timer _hoverOpenTimer;
+        private readonly System.Windows.Forms.Timer _hoverWatchTimer;
         private Font _uiFont;
         private ThemePalette _palette;
         private bool _speaking;
@@ -725,15 +927,26 @@ namespace SelectionHelper
         private int _appliedDpi = -1;
         private bool _appliedContextless = false;
         private bool _appliedExpanded = false;
-        private static readonly string[] DefaultButtonOrder = new string[] { "translate", "summary", "optimize_prompt", "speak", "copy", "screenshot" };
+        private static readonly string[] DefaultButtonOrder = new string[] { "translate", "copy", "screenshot", "explain", "speak", "summary", "optimize_prompt" };
         private static readonly HashSet<string> ValidButtonIds = new HashSet<string>(DefaultButtonOrder, StringComparer.Ordinal);
         private bool _fontBold = true;
         private bool _appliedFontBold = false;
         private bool _hasCustomTextColor = false;
         private Color _customTextColor = Color.Empty;
-        private string[] _buttonOrder = new string[] { "translate", "summary", "optimize_prompt", "speak", "copy", "screenshot" };
+        private string[] _buttonOrder = new string[] { "translate", "copy", "screenshot", "explain", "speak", "summary", "optimize_prompt" };
         private string _appliedOrderKey = "";
         private bool _layoutInitialized = false;
+
+        // Hover sub-action state machine
+        private bool _hoverEnabled = true;
+        private Dictionary<string, string> _hoverMap;
+        private string _pendingHoverHostId = "";
+        private string _activeHoverHostId = "";
+        private uint _outsideHoverSinceTick;
+        private bool _hoverPinnedForSpeaking;
+        private bool _hoverPinnedForCopyToast;
+        private bool _copyTriggeredFromHover;
+        private string _copyHoverHostId = "";
 
         // Non-activating drag state (prevents occlusion without triggering accidental clicks)
         private bool _dragCandidate;
@@ -745,6 +958,7 @@ namespace SelectionHelper
         private Point _dragStartFormLoc;
 
         public event Action<string> TranslateClicked;
+        public event Action<string> ExplainClicked;
         public event Action<string> SummaryClicked;
         public event Action<string> OptimizePromptClicked;
         public event Action<string> SpeakClicked;
@@ -757,12 +971,24 @@ namespace SelectionHelper
         public bool HasUserMoved { get { return _userMoved; } }
         public bool IsDragging { get { return _dragActive; } }
         public Color EffectiveTextColor { get { return _hasCustomTextColor ? _customTextColor : _palette.TextPrimary; } }
+        public IntPtr HoverPopupHandle { get { return (_hoverPopup == null || _hoverPopup.IsDisposed) ? IntPtr.Zero : _hoverPopup.Handle; } }
+
+        public bool IsPointInHoverPopup(Point screenPt)
+        {
+            return _hoverPopup != null && !_hoverPopup.IsDisposed && _hoverPopup.Visible && _hoverPopup.Bounds.Contains(screenPt);
+        }
+
+        public void CloseHoverPopup()
+        {
+            CloseHoverPopup(true);
+        }
 
         public ActionPillForm(string theme)
         {
             _palette = ThemePalette.ForTheme(theme);
             BackColor = _palette.Surface;
             _uiFont = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold, GraphicsUnit.Point);
+            _hoverMap = CreateDefaultHoverMap();
             _toolTip = new ToolTip();
             _toolTip.InitialDelay = 450;
             _toolTip.ReshowDelay = 150;
@@ -771,25 +997,47 @@ namespace SelectionHelper
 
             _dragGrip = new DragGripControl();
             _toolTip.SetToolTip(_dragGrip, "按住拖动工具栏，避免遮挡内容");
+            _dragGrip.MouseEnter += delegate { CancelPendingHoverOpen(); };
             _gripDiv = new Panel();
 
-            _translateBtn = CreateActionButton("译 翻译", "翻译选中文本（拖动可移动工具栏）", delegate
+            _buttonDefaultTooltips = new Dictionary<string, string>(StringComparer.Ordinal);
+            _buttonDefaultTooltips["translate"] = "翻译选中文本（拖动可移动工具栏）";
+            _buttonDefaultTooltips["copy"] = "复制选中文本并关闭浮栏";
+            _buttonDefaultTooltips["screenshot"] = "进入区域/全屏截图模式";
+            _buttonDefaultTooltips["explain"] = "解释选中术语、代码或内容";
+            _buttonDefaultTooltips["speak"] = "本地离线朗读选中文本";
+            _buttonDefaultTooltips["summary"] = "总结选中内容 (Summary)";
+            _buttonDefaultTooltips["optimize_prompt"] = "提示词优化 (Prompt Optimization)";
+
+            _translateBtn = CreateActionButton("translate", GetActionDisplayLabel("translate"), _buttonDefaultTooltips["translate"], delegate
             {
+                CloseHoverPopup(true);
                 Action<string> hnd = TranslateClicked;
                 if (hnd != null) hnd(_tokenId);
             });
-            _summaryBtn = CreateActionButton("≡ 总结", "总结选中内容 (Summary)", delegate
+            _copyBtn = CreateActionButton("copy", GetActionDisplayLabel("copy"), _buttonDefaultTooltips["copy"], delegate
             {
-                Action<string> hnd = SummaryClicked;
+                _copyTriggeredFromHover = false;
+                _copyHoverHostId = "";
+                CloseHoverPopup(true);
+                Action<string> hnd = CopyClicked;
                 if (hnd != null) hnd(_tokenId);
             });
-            _optimizePromptBtn = CreateActionButton("✦ 优化", "提示词优化 (Prompt Optimization)", delegate
+            _screenshotBtn = CreateActionButton("screenshot", GetActionDisplayLabel("screenshot"), _buttonDefaultTooltips["screenshot"], delegate
             {
-                Action<string> hnd = OptimizePromptClicked;
+                CloseHoverPopup(true);
+                Action<string> hnd = ScreenshotClicked;
                 if (hnd != null) hnd(_tokenId);
             });
-            _speakBtn = CreateActionButton("♪ 朗读", "本地离线朗读选中文本", delegate
+            _explainBtn = CreateActionButton("explain", GetActionDisplayLabel("explain"), _buttonDefaultTooltips["explain"], delegate
             {
+                CloseHoverPopup(true);
+                Action<string> hnd = ExplainClicked;
+                if (hnd != null) hnd(_tokenId);
+            });
+            _speakBtn = CreateActionButton("speak", GetActionDisplayLabel("speak"), _buttonDefaultTooltips["speak"], delegate
+            {
+                CloseHoverPopup(true);
                 if (_speaking)
                 {
                     Action stop = StopSpeakClicked;
@@ -801,37 +1049,53 @@ namespace SelectionHelper
                     if (hnd != null) hnd(_tokenId);
                 }
             });
-            _copyBtn = CreateActionButton("⎘ 复制", "复制选中文本并关闭浮栏", delegate
+            _summaryBtn = CreateActionButton("summary", GetActionDisplayLabel("summary"), _buttonDefaultTooltips["summary"], delegate
             {
-                Action<string> hnd = CopyClicked;
+                CloseHoverPopup(true);
+                Action<string> hnd = SummaryClicked;
                 if (hnd != null) hnd(_tokenId);
             });
-            _screenshotBtn = CreateActionButton("⛶ 截图", "进入区域/全屏截图模式", delegate
+            _optimizePromptBtn = CreateActionButton("optimize_prompt", GetActionDisplayLabel("optimize_prompt"), _buttonDefaultTooltips["optimize_prompt"], delegate
             {
-                Action<string> hnd = ScreenshotClicked;
+                CloseHoverPopup(true);
+                Action<string> hnd = OptimizePromptClicked;
                 if (hnd != null) hnd(_tokenId);
             });
 
             _expandDiv = new Panel();
-            _expandBtn = CreateActionButton("»", null, delegate { ToggleExpanded(); });
+            _expandBtn = CreateActionButton(null, "»", null, delegate { ToggleExpanded(); });
+            _expandBtn.MouseEnter += delegate { CancelPendingHoverOpen(); };
 
             _allButtons = new PillButton[]
             {
-                _translateBtn, _summaryBtn, _optimizePromptBtn, _speakBtn, _copyBtn, _screenshotBtn, _expandBtn
+                _translateBtn, _copyBtn, _screenshotBtn, _explainBtn, _speakBtn, _summaryBtn, _optimizePromptBtn, _expandBtn
             };
             _buttonsById = new Dictionary<string, PillButton>(StringComparer.Ordinal);
             _buttonsById["translate"] = _translateBtn;
-            _buttonsById["summary"] = _summaryBtn;
-            _buttonsById["optimize_prompt"] = _optimizePromptBtn;
-            _buttonsById["speak"] = _speakBtn;
             _buttonsById["copy"] = _copyBtn;
             _buttonsById["screenshot"] = _screenshotBtn;
+            _buttonsById["explain"] = _explainBtn;
+            _buttonsById["speak"] = _speakBtn;
+            _buttonsById["summary"] = _summaryBtn;
+            _buttonsById["optimize_prompt"] = _optimizePromptBtn;
 
-            _divs = new Panel[5];
+            _divs = new Panel[6];
             for (int i = 0; i < _divs.Length; i++)
             {
                 _divs[i] = new Panel();
             }
+
+            _hoverPopup = new HoverSubActionForm(theme);
+            HelperUtils.ForceHandleCreated(_hoverPopup);
+            _hoverPopup.ActionClicked += HandleHoverActionClicked;
+
+            _hoverOpenTimer = new System.Windows.Forms.Timer();
+            _hoverOpenTimer.Interval = 120;
+            _hoverOpenTimer.Tick += OnHoverOpenTimerTick;
+
+            _hoverWatchTimer = new System.Windows.Forms.Timer();
+            _hoverWatchTimer.Interval = 40;
+            _hoverWatchTimer.Tick += OnHoverWatchTimerTick;
 
             _copyFeedbackTimer = new System.Windows.Forms.Timer();
             _copyFeedbackTimer.Interval = 1200;
@@ -845,7 +1109,14 @@ namespace SelectionHelper
                 bool shouldHide = _autoCloseAfterCopyFeedback;
                 _copiedFeedback = false;
                 _autoCloseAfterCopyFeedback = false;
+                _hoverPinnedForCopyToast = false;
+                _copyTriggeredFromHover = false;
+                _copyHoverHostId = "";
                 UpdateCopyButtonVisual();
+                if (_hoverPopup != null && !_hoverPopup.IsDisposed && _hoverPopup.Visible)
+                {
+                    _hoverPopup.Hide();
+                }
                 if (shouldHide && Visible)
                 {
                     Hide();
@@ -877,13 +1148,31 @@ namespace SelectionHelper
             ApplyTheme(theme);
         }
 
-        private PillButton CreateActionButton(string text, string tooltip, Action onClick)
+        private static string GetActionDisplayLabel(string actionId)
+        {
+            if (string.Equals(actionId, "translate", StringComparison.Ordinal)) return "译 翻译";
+            if (string.Equals(actionId, "copy", StringComparison.Ordinal)) return "⎘ 复制";
+            if (string.Equals(actionId, "screenshot", StringComparison.Ordinal)) return "⛶ 截图";
+            if (string.Equals(actionId, "explain", StringComparison.Ordinal)) return "？ 解释";
+            if (string.Equals(actionId, "speak", StringComparison.Ordinal)) return "♪ 朗读";
+            if (string.Equals(actionId, "summary", StringComparison.Ordinal)) return "≡ 总结";
+            if (string.Equals(actionId, "optimize_prompt", StringComparison.Ordinal)) return "✦ 优化";
+            return "";
+        }
+
+        private PillButton CreateActionButton(string buttonId, string text, string tooltip, Action onClick)
         {
             PillButton btn = new PillButton();
             btn.Text = text;
             if (!string.IsNullOrEmpty(tooltip))
             {
                 _toolTip.SetToolTip(btn, tooltip);
+            }
+            if (!string.IsNullOrEmpty(buttonId))
+            {
+                string capturedId = buttonId;
+                btn.MouseEnter += delegate { OnPrimaryButtonMouseEnter(capturedId); };
+                btn.MouseLeave += delegate { OnPrimaryButtonMouseLeave(capturedId); };
             }
             btn.Click += delegate
             {
@@ -892,6 +1181,322 @@ namespace SelectionHelper
                 onClick();
             };
             return btn;
+        }
+
+        private bool CanTriggerHover()
+        {
+            return Visible &&
+                   !_contextless &&
+                   !_expanded &&
+                   !_dragActive &&
+                   _hoverEnabled &&
+                   !(_copiedFeedback && _autoCloseAfterCopyFeedback);
+        }
+
+        private bool IsHoverSubActionEnabled(string actionId)
+        {
+            if (string.Equals(actionId, "translate", StringComparison.Ordinal) ||
+                string.Equals(actionId, "explain", StringComparison.Ordinal) ||
+                string.Equals(actionId, "summary", StringComparison.Ordinal) ||
+                string.Equals(actionId, "optimize_prompt", StringComparison.Ordinal))
+            {
+                return !_speaking;
+            }
+            return true;
+        }
+
+        private void CancelPendingHoverOpen()
+        {
+            _hoverOpenTimer.Stop();
+            _pendingHoverHostId = "";
+        }
+
+        private void CloseHoverPopup(bool forceUnpin)
+        {
+            _hoverOpenTimer.Stop();
+            _hoverWatchTimer.Stop();
+            _pendingHoverHostId = "";
+            _activeHoverHostId = "";
+            _outsideHoverSinceTick = 0;
+            if (forceUnpin)
+            {
+                _hoverPinnedForSpeaking = false;
+                _hoverPinnedForCopyToast = false;
+                _copyTriggeredFromHover = false;
+                _copyHoverHostId = "";
+            }
+            if (_hoverPopup != null && !_hoverPopup.IsDisposed && _hoverPopup.Visible)
+            {
+                _hoverPopup.Hide();
+            }
+        }
+
+        private void OnPrimaryButtonMouseEnter(string buttonId)
+        {
+            if (!CanTriggerHover()) return;
+            if (_hoverPinnedForSpeaking || _hoverPinnedForCopyToast) return;
+
+            string subActionId;
+            bool hasSub = _hoverMap.TryGetValue(buttonId, out subActionId) && !string.IsNullOrEmpty(subActionId);
+
+            if (_hoverPopup.Visible)
+            {
+                CancelPendingHoverOpen();
+                if (hasSub)
+                {
+                    if (!string.Equals(_activeHoverHostId, buttonId, StringComparison.Ordinal) ||
+                        !string.Equals(_hoverPopup.ActionId, subActionId, StringComparison.Ordinal))
+                    {
+                        ShowHoverPopupForHost(buttonId, subActionId);
+                    }
+                    else
+                    {
+                        _outsideHoverSinceTick = 0;
+                    }
+                }
+                else
+                {
+                    CloseHoverPopup(false);
+                }
+                return;
+            }
+
+            CancelPendingHoverOpen();
+            if (!hasSub) return;
+            _pendingHoverHostId = buttonId;
+            _hoverOpenTimer.Interval = 120;
+            _hoverOpenTimer.Start();
+        }
+
+        private void OnPrimaryButtonMouseLeave(string buttonId)
+        {
+            if (string.Equals(_pendingHoverHostId, buttonId, StringComparison.Ordinal))
+            {
+                CancelPendingHoverOpen();
+            }
+        }
+
+        private void OnHoverOpenTimerTick(object sender, EventArgs e)
+        {
+            _hoverOpenTimer.Stop();
+            string hostId = _pendingHoverHostId;
+            _pendingHoverHostId = "";
+            if (string.IsNullOrEmpty(hostId)) return;
+            if (!CanTriggerHover() || _hoverPinnedForSpeaking || _hoverPinnedForCopyToast) return;
+
+            PillButton hostBtn;
+            if (!_buttonsById.TryGetValue(hostId, out hostBtn) || !hostBtn.Visible) return;
+
+            string subActionId;
+            if (!_hoverMap.TryGetValue(hostId, out subActionId) || string.IsNullOrEmpty(subActionId)) return;
+
+            Rectangle hostScreen = hostBtn.RectangleToScreen(hostBtn.ClientRectangle);
+            if (!hostScreen.Contains(Cursor.Position)) return;
+
+            ShowHoverPopupForHost(hostId, subActionId);
+        }
+
+        private Point ComputeHoverPopupLocation(PillButton hostBtn)
+        {
+            Rectangle hostScreen = hostBtn.RectangleToScreen(hostBtn.ClientRectangle);
+            Point hostCenter = HelperUtils.RectCenter(hostScreen);
+            Screen screen = Screen.FromPoint(hostCenter);
+            Rectangle wa = screen != null ? screen.WorkingArea : Screen.PrimaryScreen.WorkingArea;
+            float s = GetDpiScaleForPoint(hostCenter) * (_toolbarScale / 100f);
+            int gap = Math.Max(3, (int)Math.Round(4 * s));
+            int hoverW = _hoverPopup.Width;
+            int hoverH = _hoverPopup.Height;
+
+            int x = HelperUtils.Clamp(hostScreen.Left + (hostScreen.Width - hoverW) / 2, wa.Left + 6, wa.Right - hoverW - 6);
+            int pillTop = Math.Min(hostScreen.Top, Bounds.Top);
+            int pillBottom = Math.Max(hostScreen.Bottom, Bounds.Bottom);
+            int yAbove = pillTop - hoverH - gap;
+            int yBelow = pillBottom + gap;
+            int y = yAbove >= wa.Top + 6 ? yAbove : yBelow;
+            y = HelperUtils.Clamp(y, wa.Top + 6, wa.Bottom - hoverH - 6);
+            return new Point(x, y);
+        }
+
+        private void ShowHoverPopupForHost(string hostId, string subActionId)
+        {
+            PillButton hostBtn;
+            if (!_buttonsById.TryGetValue(hostId, out hostBtn) || !hostBtn.Visible || !Visible) return;
+
+            _activeHoverHostId = hostId;
+            _outsideHoverSinceTick = 0;
+
+            bool actionEnabled = IsHoverSubActionEnabled(subActionId);
+            _hoverPopup.ConfigureAction(subActionId, GetActionDisplayLabel(subActionId), actionEnabled, _speaking, _copiedFeedback && _hoverPinnedForCopyToast);
+            _hoverPopup.ShowTopMostNoActivate(ComputeHoverPopupLocation(hostBtn));
+            _hoverWatchTimer.Start();
+        }
+
+        private void OnHoverWatchTimerTick(object sender, EventArgs e)
+        {
+            if (!Visible || _contextless || _expanded || !_hoverPopup.Visible)
+            {
+                CloseHoverPopup(true);
+                return;
+            }
+            if (_hoverPinnedForSpeaking || _hoverPinnedForCopyToast)
+            {
+                _outsideHoverSinceTick = 0;
+                return;
+            }
+
+            PillButton hostBtn;
+            if (string.IsNullOrEmpty(_activeHoverHostId) || !_buttonsById.TryGetValue(_activeHoverHostId, out hostBtn) || !hostBtn.Visible)
+            {
+                CloseHoverPopup(false);
+                return;
+            }
+
+            Point cursor = Cursor.Position;
+            Rectangle rBtn = hostBtn.RectangleToScreen(hostBtn.ClientRectangle);
+            Rectangle rPopup = _hoverPopup.Bounds;
+            Rectangle rBtnPad = Rectangle.Inflate(rBtn, 2, 2);
+            Rectangle rPopupPad = Rectangle.Inflate(rPopup, 2, 2);
+
+            int bridgeLeft = Math.Min(rBtnPad.Left, rPopupPad.Left);
+            int bridgeRight = Math.Max(rBtnPad.Right, rPopupPad.Right);
+            int bridgeTop = Math.Min(rBtnPad.Bottom, rPopupPad.Bottom);
+            int bridgeBottom = Math.Max(rBtnPad.Top, rPopupPad.Top);
+            Rectangle rBridge = Rectangle.FromLTRB(bridgeLeft, bridgeTop, bridgeRight, bridgeBottom);
+
+            bool insideUnion = rBtnPad.Contains(cursor) || rPopupPad.Contains(cursor) || rBridge.Contains(cursor);
+            if (insideUnion)
+            {
+                _outsideHoverSinceTick = 0;
+                return;
+            }
+
+            uint now = unchecked((uint)Environment.TickCount);
+            if (_outsideHoverSinceTick == 0)
+            {
+                _outsideHoverSinceTick = now == 0 ? 1u : now;
+                return;
+            }
+            if (unchecked(now - _outsideHoverSinceTick) >= 120u)
+            {
+                CloseHoverPopup(false);
+            }
+        }
+
+        private void HandleHoverActionClicked(string actionId)
+        {
+            if (_copiedFeedback && _autoCloseAfterCopyFeedback) return;
+            if (string.IsNullOrEmpty(actionId)) return;
+
+            if (string.Equals(actionId, "translate", StringComparison.Ordinal))
+            {
+                CloseHoverPopup(true);
+                Action<string> hnd = TranslateClicked;
+                if (hnd != null) hnd(_tokenId);
+            }
+            else if (string.Equals(actionId, "explain", StringComparison.Ordinal))
+            {
+                CloseHoverPopup(true);
+                Action<string> hnd = ExplainClicked;
+                if (hnd != null) hnd(_tokenId);
+            }
+            else if (string.Equals(actionId, "summary", StringComparison.Ordinal))
+            {
+                CloseHoverPopup(true);
+                Action<string> hnd = SummaryClicked;
+                if (hnd != null) hnd(_tokenId);
+            }
+            else if (string.Equals(actionId, "optimize_prompt", StringComparison.Ordinal))
+            {
+                CloseHoverPopup(true);
+                Action<string> hnd = OptimizePromptClicked;
+                if (hnd != null) hnd(_tokenId);
+            }
+            else if (string.Equals(actionId, "screenshot", StringComparison.Ordinal))
+            {
+                CloseHoverPopup(true);
+                Action<string> hnd = ScreenshotClicked;
+                if (hnd != null) hnd(_tokenId);
+            }
+            else if (string.Equals(actionId, "copy", StringComparison.Ordinal))
+            {
+                if (!string.Equals(_tokenId, "preview", StringComparison.Ordinal))
+                {
+                    _copyTriggeredFromHover = true;
+                    _copyHoverHostId = _activeHoverHostId;
+                }
+                Action<string> hnd = CopyClicked;
+                if (hnd != null) hnd(_tokenId);
+            }
+            else if (string.Equals(actionId, "speak", StringComparison.Ordinal))
+            {
+                if (_speaking)
+                {
+                    Action stop = StopSpeakClicked;
+                    if (stop != null) stop();
+                }
+                else
+                {
+                    Action<string> hnd = SpeakClicked;
+                    if (hnd != null) hnd(_tokenId);
+                }
+            }
+        }
+
+        private bool IsActionButtonShown(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return false;
+            if (_contextless)
+            {
+                return string.Equals(id, "screenshot", StringComparison.Ordinal);
+            }
+            bool hasOverflow = _buttonOrder.Length > MaxCollapsedButtons;
+            int visibleCount = (!hasOverflow || _expanded) ? _buttonOrder.Length : MaxCollapsedButtons;
+            for (int i = 0; i < visibleCount && i < _buttonOrder.Length; i++)
+            {
+                if (string.Equals(_buttonOrder[i], id, StringComparison.Ordinal)) return true;
+            }
+            return false;
+        }
+
+        private bool TryFindVisibleHostButtonForHoverTarget(string targetActionId, out string hostId, out PillButton hostBtn)
+        {
+            hostId = "";
+            hostBtn = null;
+            if (string.IsNullOrEmpty(targetActionId) || _hoverMap == null || _contextless) return false;
+            int limit = Math.Min(MaxCollapsedButtons, _buttonOrder.Length);
+            for (int i = 0; i < limit; i++)
+            {
+                string id = _buttonOrder[i];
+                PillButton btn;
+                if (!_buttonsById.TryGetValue(id, out btn)) continue;
+                string sub;
+                if (_hoverMap.TryGetValue(id, out sub) && string.Equals(sub, targetActionId, StringComparison.Ordinal))
+                {
+                    hostId = id;
+                    hostBtn = btn;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private void RefreshHoverIndicatorsAndTooltips()
+        {
+            bool allowIndicators = _hoverEnabled && !_contextless && !_expanded;
+            Color indicatorColor = _palette != null ? _palette.AccentTop : EffectiveTextColor;
+
+            foreach (KeyValuePair<string, PillButton> kv in _buttonsById)
+            {
+                string id = kv.Key;
+                PillButton btn = kv.Value;
+                string subId;
+                bool shownInLayout = IsActionButtonShown(id);
+                bool hasHover = allowIndicators && shownInLayout && _hoverMap != null && _hoverMap.TryGetValue(id, out subId) && !string.IsNullOrEmpty(subId);
+                btn.SetHasHoverIndicator(hasHover, hasHover ? indicatorColor : Color.Empty);
+                string defaultTip;
+                if (!_buttonDefaultTooltips.TryGetValue(id, out defaultTip)) defaultTip = "";
+                _toolTip.SetToolTip(btn, hasHover ? "" : defaultTip);
+            }
         }
 
         private void RefreshScale()
@@ -909,8 +1514,20 @@ namespace SelectionHelper
             bool next = !_contextless && _buttonOrder.Length > MaxCollapsedButtons && expanded;
             if (_expanded == next) return;
             _expanded = next;
+            CloseHoverPopup(true);
             UpdateExpandButtonVisual();
             RefreshScale();
+            RefreshHoverIndicatorsAndTooltips();
+            if (!_expanded && _speaking && Visible && !_contextless && !IsActionButtonShown("speak") && _hoverEnabled)
+            {
+                string hostId;
+                PillButton hostBtn;
+                if (TryFindVisibleHostButtonForHoverTarget("speak", out hostId, out hostBtn))
+                {
+                    _hoverPinnedForSpeaking = true;
+                    ShowHoverPopupForHost(hostId, "speak");
+                }
+            }
             Invalidate();
         }
 
@@ -943,9 +1560,19 @@ namespace SelectionHelper
 
         private void ResetDragState()
         {
+            bool wasDragging = _dragActive;
             _dragCandidate = false;
             _dragActive = false;
             _dragFromDedicatedGrip = false;
+            if (wasDragging && _hoverPinnedForSpeaking && _speaking && Visible && !_contextless && !_expanded && !IsActionButtonShown("speak") && _hoverEnabled)
+            {
+                string hostId;
+                PillButton hostBtn;
+                if (TryFindVisibleHostButtonForHoverTarget("speak", out hostId, out hostBtn))
+                {
+                    ShowHoverPopupForHost(hostId, "speak");
+                }
+            }
         }
 
         private void AttachDragSurface(Control ctrl, bool isDedicatedGrip)
@@ -973,6 +1600,7 @@ namespace SelectionHelper
                     _dragActive = true;
                     _suppressNextClick = true;
                     _userMoved = true;
+                    CloseHoverPopup(false);
                     PillButton pb = sender as PillButton;
                     if (pb != null) pb.CancelPressedVisual();
                 }
@@ -1035,9 +1663,10 @@ namespace SelectionHelper
             int sepInset = (int)Math.Round(5 * s);
             int sepH = Math.Max(8, btnH - sepInset * 2);
 
+            float primaryFontPt = Math.Max(7.5f, 9.5f * uiRatio);
             Font oldFont;
             FontStyle style = _fontBold ? FontStyle.Bold : FontStyle.Regular;
-            Font newFont = UpdateFontIfChanged(_uiFont, Math.Max(7.5f, 9.5f * uiRatio), style, out oldFont);
+            Font newFont = UpdateFontIfChanged(_uiFont, primaryFontPt, style, out oldFont);
             _uiFont = newFont;
 
             // Assign the updated font to ALL buttons unconditionally before disposing oldFont,
@@ -1060,10 +1689,11 @@ namespace SelectionHelper
                 int compactW = buttonsStartX + compactBtnW + pad;
                 Size = new Size(compactW, h);
                 _translateBtn.Visible = false;
+                _copyBtn.Visible = false;
+                _explainBtn.Visible = false;
+                _speakBtn.Visible = false;
                 _summaryBtn.Visible = false;
                 _optimizePromptBtn.Visible = false;
-                _speakBtn.Visible = false;
-                _copyBtn.Visible = false;
                 _expandDiv.Visible = false;
                 _expandBtn.Visible = false;
                 for (int i = 0; i < _divs.Length; i++) _divs[i].Visible = false;
@@ -1119,8 +1749,25 @@ namespace SelectionHelper
                 Size = new Size(x + pad, h);
             }
 
+            _hoverPopup.ApplyMetrics(btnW, btnH, pad, primaryFontPt, _fontBold);
+            RefreshHoverIndicatorsAndTooltips();
+
             SafeDisposeFont(oldFont);
             ResizeNoActivateIfVisible();
+
+            if (_hoverPopup.Visible)
+            {
+                PillButton hostBtn;
+                if (!_contextless && !_expanded && !string.IsNullOrEmpty(_activeHoverHostId) &&
+                    _buttonsById.TryGetValue(_activeHoverHostId, out hostBtn) && hostBtn.Visible)
+                {
+                    _hoverPopup.ShowTopMostNoActivate(ComputeHoverPopupLocation(hostBtn));
+                }
+                else
+                {
+                    CloseHoverPopup(true);
+                }
+            }
         }
 
         public static string[] NormalizeButtonOrder(IList<string> rawOrder)
@@ -1150,11 +1797,116 @@ namespace SelectionHelper
             return result.ToArray();
         }
 
+        public static Dictionary<string, string> CreateDefaultHoverMap()
+        {
+            Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.Ordinal);
+            map["translate"] = "speak";
+            map["explain"] = "summary";
+            map["copy"] = "optimize_prompt";
+            return map;
+        }
+
+        public static Dictionary<string, string> NormalizeHoverMap(IDictionary<string, object> rawMap)
+        {
+            Dictionary<string, string> result = new Dictionary<string, string>(StringComparer.Ordinal);
+            if (rawMap == null) return result;
+            foreach (KeyValuePair<string, object> kv in rawMap)
+            {
+                if (string.IsNullOrWhiteSpace(kv.Key) || kv.Value == null) continue;
+                string host = kv.Key.Trim().ToLowerInvariant();
+                string sub = Convert.ToString(kv.Value).Trim().ToLowerInvariant();
+                if (string.IsNullOrEmpty(sub)) continue;
+                if (!ValidButtonIds.Contains(host) || !ValidButtonIds.Contains(sub)) continue;
+                if (string.Equals(host, sub, StringComparison.Ordinal)) continue;
+                result[host] = sub;
+            }
+            return result;
+        }
+
+        public static Dictionary<string, string> NormalizeHoverMap(IDictionary<string, string> rawMap)
+        {
+            Dictionary<string, string> result = new Dictionary<string, string>(StringComparer.Ordinal);
+            if (rawMap == null) return result;
+            foreach (KeyValuePair<string, string> kv in rawMap)
+            {
+                if (string.IsNullOrWhiteSpace(kv.Key) || string.IsNullOrWhiteSpace(kv.Value)) continue;
+                string host = kv.Key.Trim().ToLowerInvariant();
+                string sub = kv.Value.Trim().ToLowerInvariant();
+                if (!ValidButtonIds.Contains(host) || !ValidButtonIds.Contains(sub)) continue;
+                if (string.Equals(host, sub, StringComparison.Ordinal)) continue;
+                result[host] = sub;
+            }
+            return result;
+        }
+
+        private void ReconcileSpeakingStopVisibility()
+        {
+            if (!_speaking || !Visible || _contextless) return;
+            if (IsActionButtonShown("speak"))
+            {
+                if (_hoverPinnedForSpeaking || (_hoverPopup.Visible && string.Equals(_hoverPopup.ActionId, "speak", StringComparison.Ordinal)))
+                {
+                    CloseHoverPopup(true);
+                }
+                return;
+            }
+
+            string hostId;
+            PillButton hostBtn;
+            if (!_expanded && _hoverEnabled && TryFindVisibleHostButtonForHoverTarget("speak", out hostId, out hostBtn))
+            {
+                CancelPendingHoverOpen();
+                _hoverPinnedForSpeaking = true;
+                ShowHoverPopupForHost(hostId, "speak");
+            }
+            else
+            {
+                CloseHoverPopup(true);
+                SetExpanded(true);
+            }
+        }
+
+        public void ClearPendingHoverCopyTarget()
+        {
+            _copyTriggeredFromHover = false;
+            _copyHoverHostId = "";
+        }
+
         public void ApplyButtonOrder(IList<string> rawOrder)
         {
             _buttonOrder = NormalizeButtonOrder(rawOrder);
             UpdateExpandButtonVisual();
             RefreshScale();
+            ReconcileSpeakingStopVisibility();
+            RefreshHoverIndicatorsAndTooltips();
+            Invalidate();
+        }
+
+        public void ApplyHoverConfig(bool enabled, Dictionary<string, string> hoverMap)
+        {
+            _hoverEnabled = enabled;
+            _hoverMap = NormalizeHoverMap(hoverMap);
+            if (_speaking && Visible && !_contextless)
+            {
+                ReconcileSpeakingStopVisibility();
+            }
+            else if (!_hoverEnabled)
+            {
+                CloseHoverPopup(true);
+            }
+            else if (_hoverPopup.Visible && !_hoverPinnedForSpeaking && !_hoverPinnedForCopyToast)
+            {
+                string nextSub;
+                if (!string.IsNullOrEmpty(_activeHoverHostId) && _hoverMap.TryGetValue(_activeHoverHostId, out nextSub) && !string.IsNullOrEmpty(nextSub))
+                {
+                    ShowHoverPopupForHost(_activeHoverHostId, nextSub);
+                }
+                else
+                {
+                    CloseHoverPopup(false);
+                }
+            }
+            RefreshHoverIndicatorsAndTooltips();
             Invalidate();
         }
 
@@ -1202,12 +1954,15 @@ namespace SelectionHelper
             Color textColor = EffectiveTextColor;
             _dragGrip.StyleColors(_palette.TextMuted, textColor, _palette.HoverBg);
             _translateBtn.StyleColors(Color.Transparent, _palette.HoverBg, textColor, false);
+            _explainBtn.StyleColors(Color.Transparent, _palette.HoverBg, textColor, false);
             _summaryBtn.StyleColors(Color.Transparent, _palette.HoverBg, textColor, false);
             _optimizePromptBtn.StyleColors(Color.Transparent, _palette.HoverBg, textColor, false);
             _screenshotBtn.StyleColors(Color.Transparent, _palette.HoverBg, textColor, false);
             UpdateExpandButtonVisual();
             UpdateSpeakButtonVisual();
             UpdateCopyButtonVisual();
+            _hoverPopup.ApplyPalette(_palette, textColor);
+            RefreshHoverIndicatorsAndTooltips();
             Invalidate();
         }
 
@@ -1221,6 +1976,9 @@ namespace SelectionHelper
             _copyFeedbackSeq++;
             _copiedFeedback = false;
             _autoCloseAfterCopyFeedback = false;
+            _hoverPinnedForCopyToast = false;
+            _copyTriggeredFromHover = false;
+            _copyHoverHostId = "";
             _copyFeedbackTimer.Stop();
         }
 
@@ -1234,6 +1992,7 @@ namespace SelectionHelper
             _suppressNextClick = false;
             ResetDragState();
             ResetCopyFeedbackState();
+            CloseHoverPopup(true);
         }
 
         public void ShowForOffer(string tokenId, Rectangle anchorRect)
@@ -1241,6 +2000,7 @@ namespace SelectionHelper
             _speaking = false;
             ResetShowState(tokenId, false, false, false, anchorRect);
             _translateBtn.Enabled = true;
+            _explainBtn.Enabled = true;
             _summaryBtn.Enabled = true;
             _optimizePromptBtn.Enabled = true;
             _copyBtn.Enabled = true;
@@ -1248,6 +2008,7 @@ namespace SelectionHelper
             UpdateExpandButtonVisual();
             UpdateSpeakButtonVisual();
             UpdateCopyButtonVisual();
+            RefreshHoverIndicatorsAndTooltips();
             Point pos = ClampToMonitor(anchorRect, Size, true);
             ShowTopMostNoActivate(pos);
         }
@@ -1257,6 +2018,7 @@ namespace SelectionHelper
             _speaking = false;
             ResetShowState("contextless", true, false, false, new Rectangle(cursorPt.X, cursorPt.Y, 4, 4));
             ApplyScale(_toolbarScale, cursorPt);
+            RefreshHoverIndicatorsAndTooltips();
             Point pos = ClampToMonitor(_lastAnchor, Size, true);
             ShowTopMostNoActivate(pos);
         }
@@ -1283,6 +2045,7 @@ namespace SelectionHelper
             UpdateExpandButtonVisual();
             UpdateSpeakButtonVisual();
             UpdateCopyButtonVisual();
+            RefreshHoverIndicatorsAndTooltips();
             ShowTopMostNoActivate(snap.Location);
         }
 
@@ -1292,7 +2055,44 @@ namespace SelectionHelper
             _copyFeedbackTimerSeq = _copyFeedbackSeq;
             _copiedFeedback = true;
             _autoCloseAfterCopyFeedback = true;
-            UpdateCopyButtonVisual();
+            CancelPendingHoverOpen();
+
+            if (_copyTriggeredFromHover)
+            {
+                bool shownOnHover = false;
+                if (_hoverPopup.Visible && string.Equals(_hoverPopup.ActionId, "copy", StringComparison.Ordinal))
+                {
+                    shownOnHover = true;
+                }
+                else if (Visible && !_contextless && !_expanded)
+                {
+                    PillButton hostBtn;
+                    if (!string.IsNullOrEmpty(_copyHoverHostId) && _buttonsById.TryGetValue(_copyHoverHostId, out hostBtn) && hostBtn.Visible)
+                    {
+                        _activeHoverHostId = _copyHoverHostId;
+                        _hoverPopup.ConfigureAction("copy", GetActionDisplayLabel("copy"), true, _speaking, true);
+                        _hoverPopup.ShowTopMostNoActivate(ComputeHoverPopupLocation(hostBtn));
+                        shownOnHover = true;
+                    }
+                }
+
+                if (shownOnHover)
+                {
+                    _hoverPinnedForCopyToast = true;
+                    _hoverWatchTimer.Stop();
+                    _hoverPopup.UpdateVisualState(true, _speaking, true);
+                }
+                else
+                {
+                    UpdateCopyButtonVisual();
+                }
+            }
+            else
+            {
+                CloseHoverPopup(true);
+                UpdateCopyButtonVisual();
+            }
+
             _copyFeedbackTimer.Stop();
             _copyFeedbackTimer.Interval = Math.Max(150, delayMs);
             _copyFeedbackTimer.Start();
@@ -1302,13 +2102,27 @@ namespace SelectionHelper
         {
             _speaking = speaking;
             _translateBtn.Enabled = !speaking;
+            _explainBtn.Enabled = !speaking;
             _summaryBtn.Enabled = !speaking;
             _optimizePromptBtn.Enabled = !speaking;
-            if (speaking && Visible && !_contextless && !_speakBtn.Visible)
+            if (speaking)
             {
-                SetExpanded(true);
+                ReconcileSpeakingStopVisibility();
+            }
+            else
+            {
+                bool wasPinned = _hoverPinnedForSpeaking;
+                _hoverPinnedForSpeaking = false;
+                if (wasPinned || (_hoverPopup.Visible && string.Equals(_hoverPopup.ActionId, "speak", StringComparison.Ordinal)))
+                {
+                    CloseHoverPopup(true);
+                }
             }
             UpdateSpeakButtonVisual();
+            if (_hoverPopup.Visible)
+            {
+                _hoverPopup.UpdateVisualState(IsHoverSubActionEnabled(_hoverPopup.ActionId), _speaking, _copiedFeedback && _hoverPinnedForCopyToast);
+            }
         }
 
         private void UpdateSpeakButtonVisual()
@@ -1347,6 +2161,11 @@ namespace SelectionHelper
                 ResetDragState();
                 _suppressNextClick = false;
                 ResetCopyFeedbackState();
+                CloseHoverPopup(true);
+                for (int i = 0; i < _allButtons.Length; i++)
+                {
+                    _allButtons[i].ResetHoverVisual();
+                }
             }
         }
 
@@ -1355,6 +2174,9 @@ namespace SelectionHelper
             if (disposing)
             {
                 HelperUtils.SafeDispose(_copyFeedbackTimer);
+                HelperUtils.SafeDispose(_hoverOpenTimer);
+                HelperUtils.SafeDispose(_hoverWatchTimer);
+                HelperUtils.SafeDispose(_hoverPopup);
                 HelperUtils.SafeDispose(_toolTip);
                 SafeDisposeFont(_uiFont);
             }
@@ -1547,11 +2369,12 @@ namespace SelectionHelper
         private Font _uiFont;
         private Font _boldFont;
         private Font _bodyFont;
+        private Font _bodyBoldFont;
         private Font _langBtnFont;
 
         private ThemePalette _palette;
         private string _tokenId = "";
-        private string _mode = "translate"; // "translate" | "summary" | "optimize_prompt"
+        private string _mode = "translate"; // "translate" | "explain" | "summary" | "optimize_prompt"
         private string _appliedMode = "";
         private string _targetCode = "zh-Hans";
         private string _sourceText = "";
@@ -1559,6 +2382,7 @@ namespace SelectionHelper
         private bool _canReplace;
         private bool _isComplete;
         private bool _statusIsError;
+        private bool _showingErrorText;
         private bool _cardDragging;
         private bool _cardUserMoved;
         private Point _cardDragStartCursor;
@@ -1571,12 +2395,17 @@ namespace SelectionHelper
         private int _appliedToolbarScale = -1;
         private int _appliedFontScale = -1;
         private int _appliedDpi = -1;
+        private float _appliedDpiScale = 1f;
         private List<LanguageOption> _languages = new List<LanguageOption>();
         private readonly System.Windows.Forms.Timer _copyResetTimer;
         private readonly SpeakMenuForm _speakMenu;
         private readonly System.Windows.Forms.Timer _hoverWatchTimer;
         private readonly System.Windows.Forms.Timer _ttsLoadingTimer;
+        private readonly System.Windows.Forms.Timer _mdRenderTimer;
         private uint _outsideHoverSinceTick;
+        private uint _lastMdRenderTick;
+        private bool _hasRenderedStreamChunk;
+        private bool _mdRenderPending;
 
         public event Action<string, string> RetranslateRequested;
         public event Action<string, string> ReplaceRequested;
@@ -1612,6 +2441,7 @@ namespace SelectionHelper
             _uiFont = new Font("Microsoft YaHei UI", 9f, FontStyle.Regular, GraphicsUnit.Point);
             _boldFont = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold, GraphicsUnit.Point);
             _bodyFont = new Font("Microsoft YaHei UI", 10f, FontStyle.Regular, GraphicsUnit.Point);
+            _bodyBoldFont = new Font("Microsoft YaHei UI", 10f, FontStyle.Bold, GraphicsUnit.Point);
             _langBtnFont = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Regular, GraphicsUnit.Point);
 
             _sourceLabel = new Label();
@@ -1725,6 +2555,10 @@ namespace SelectionHelper
                 _copyBtn.Text = "复制";
             };
 
+            _mdRenderTimer = new System.Windows.Forms.Timer();
+            _mdRenderTimer.Interval = 90;
+            _mdRenderTimer.Tick += OnMarkdownRenderTimerTick;
+
             Controls.Add(_sourceLabel);
             Controls.Add(_targetBtn);
             Controls.Add(_statusLabel);
@@ -1834,6 +2668,7 @@ namespace SelectionHelper
             _appliedToolbarScale = nextToolbar;
             _appliedFontScale = nextFont;
             _appliedDpi = curDpi;
+            _appliedDpiScale = dpiScale;
             _appliedMode = _mode;
 
             float uiRatio = _toolbarScale / 100f;
@@ -1849,15 +2684,18 @@ namespace SelectionHelper
             int footerH = (int)Math.Round(44 * s);
             _headerHeightPx = headerH;
 
-            Font oldUi, oldBold, oldBody, oldLang;
+            float bodyPt = Math.Max(8f, 10f * fontRatio);
+            Font oldUi, oldBold, oldBody, oldBodyBold, oldLang;
             Font newUi = UpdateFontIfChanged(_uiFont, Math.Max(7.5f, 9f * uiRatio), FontStyle.Regular, out oldUi);
             Font newBold = UpdateFontIfChanged(_boldFont, Math.Max(7.5f, 9f * uiRatio), FontStyle.Bold, out oldBold);
-            Font newBody = UpdateFontIfChanged(_bodyFont, Math.Max(8f, 10f * fontRatio), FontStyle.Regular, out oldBody);
+            Font newBody = UpdateFontIfChanged(_bodyFont, bodyPt, FontStyle.Regular, out oldBody);
+            Font newBodyBold = UpdateFontIfChanged(_bodyBoldFont, bodyPt, FontStyle.Bold, out oldBodyBold);
             Font newLang = UpdateFontIfChanged(_langBtnFont, Math.Max(7f, 8.5f * uiRatio), FontStyle.Regular, out oldLang);
 
             _uiFont = newUi;
             _boldFont = newBold;
             _bodyFont = newBody;
+            _bodyBoldFont = newBodyBold;
             _langBtnFont = newLang;
 
             Size = new Size(w, h);
@@ -1939,23 +2777,32 @@ namespace SelectionHelper
             UpdateZoomButtons();
             RebuildLangPicker();
 
+            if (Visible && string.Equals(_tokenId, "preview", StringComparison.Ordinal))
+            {
+                _latestTranslation = BuildPreviewText();
+                RenderMarkdownToOutputBox(_latestTranslation, false, false);
+            }
+            else if (!_showingErrorText && !string.IsNullOrEmpty(_latestTranslation))
+            {
+                RenderMarkdownToOutputBox(_latestTranslation, false, false);
+            }
+
             // Dispose previous GDI fonts only when size/style actually changed and after all controls switched.
             SafeDisposeFont(oldUi);
             SafeDisposeFont(oldBold);
             SafeDisposeFont(oldBody);
+            SafeDisposeFont(oldBodyBold);
             SafeDisposeFont(oldLang);
-
-            if (Visible && string.Equals(_tokenId, "preview", StringComparison.Ordinal))
-            {
-                _outputBox.Text = BuildPreviewText();
-            }
 
             ResizeNoActivateIfVisible();
         }
 
         private string BuildPreviewText()
         {
-            return "这是翻译结果与皮肤预览（当前字号 " + _translationFontScale + "%，工具栏尺寸 " + _toolbarScale + "%）。\n点击下方 A- / 100% / A+ 或在设置页切换节气 / 节日皮肤可实时生效；点击右上角 × 或按 Esc 关闭预览。";
+            return "**皮肤与富文本卡片预览**（字号 `" + _translationFontScale + "%`，工具栏 `" + _toolbarScale + "%`）\n" +
+                   "- **悬停副功能**：将鼠标移至上方工具栏带标记按钮可预览 **90%** 悬停副动作\n" +
+                   "- **实时生效**：点击下方 `A-` / `100%` / `A+` 或切换节气 / 节日皮肤立即更新\n" +
+                   "  - 点击右上角 `×` 或按 `Esc` 关闭预览";
         }
 
         private void UpdateZoomButtons()
@@ -1992,7 +2839,11 @@ namespace SelectionHelper
             Color prevOutputFore = _outputBox.ForeColor;
             _outputBox.BackColor = _palette.Surface;
             _outputBox.ForeColor = _palette.TextPrimary;
-            if (_outputBox.TextLength > 0 && prevOutputFore.ToArgb() != _palette.TextPrimary.ToArgb())
+            if (!_showingErrorText && !string.IsNullOrEmpty(_latestTranslation))
+            {
+                RenderMarkdownToOutputBox(_latestTranslation, false, false);
+            }
+            else if (_outputBox.TextLength > 0 && prevOutputFore.ToArgb() != _palette.TextPrimary.ToArgb())
             {
                 NativeMethods.POINT scrollPos = new NativeMethods.POINT();
                 bool hasHandle = _outputBox.IsHandleCreated;
@@ -2018,6 +2869,7 @@ namespace SelectionHelper
 
         private string RunningStatusText()
         {
+            if (string.Equals(_mode, "explain", StringComparison.Ordinal)) return "解释中…";
             if (string.Equals(_mode, "summary", StringComparison.Ordinal)) return "总结中…";
             if (string.Equals(_mode, "optimize_prompt", StringComparison.Ordinal)) return "优化中…";
             return "翻译中…";
@@ -2025,9 +2877,313 @@ namespace SelectionHelper
 
         private string TruncatedStatusText()
         {
+            if (string.Equals(_mode, "explain", StringComparison.Ordinal)) return "解释被截断";
             if (string.Equals(_mode, "summary", StringComparison.Ordinal)) return "摘要被截断";
             if (string.Equals(_mode, "optimize_prompt", StringComparison.Ordinal)) return "结果被截断";
             return "译文被截断";
+        }
+
+        private Color ResolveInlineCodeColor()
+        {
+            if (_palette == null) return Color.FromArgb(79, 146, 252);
+            Color c = _palette.IsDark ? _palette.AccentTop : _palette.AccentBg;
+            if (_palette.IsDark && c.GetBrightness() < 0.55f)
+            {
+                return ControlPaint.Light(c, 0.35f);
+            }
+            if (!_palette.IsDark && c.GetBrightness() > 0.58f)
+            {
+                return ControlPaint.Dark(c, 0.25f);
+            }
+            return c;
+        }
+
+        private void OnMarkdownRenderTimerTick(object sender, EventArgs e)
+        {
+            _mdRenderTimer.Stop();
+            if (!_mdRenderPending || _isComplete || _showingErrorText)
+            {
+                _mdRenderPending = false;
+                return;
+            }
+            _mdRenderPending = false;
+            _hasRenderedStreamChunk = true;
+            _lastMdRenderTick = unchecked((uint)Environment.TickCount);
+            RenderMarkdownToOutputBox(_latestTranslation, true, false);
+        }
+
+        private void RenderMarkdownToOutputBox(string markdown, bool scrollToEnd, bool resetScrollToTop = false)
+        {
+            if (_outputBox == null || _outputBox.IsDisposed) return;
+            string text = markdown ?? "";
+            bool hasHandle = _outputBox.IsHandleCreated;
+            NativeMethods.POINT savedScroll = new NativeMethods.POINT();
+            int savedSelStart = 0;
+            int savedSelLen = 0;
+            if (hasHandle)
+            {
+                if (!scrollToEnd && !resetScrollToTop)
+                {
+                    NativeMethods.SendMessage(_outputBox.Handle, NativeMethods.EM_GETSCROLLPOS, IntPtr.Zero, ref savedScroll);
+                    savedSelStart = _outputBox.SelectionStart;
+                    savedSelLen = _outputBox.SelectionLength;
+                }
+                NativeMethods.SendMessage(_outputBox.Handle, NativeMethods.WM_SETREDRAW, IntPtr.Zero, IntPtr.Zero);
+            }
+
+            try
+            {
+                _outputBox.Clear();
+                _outputBox.SelectionIndent = 0;
+                _outputBox.SelectionHangingIndent = 0;
+                _outputBox.SelectionFont = _bodyFont;
+                _outputBox.SelectionColor = _palette.TextPrimary;
+
+                if (text.Length > 0)
+                {
+                    string normalized = text.Replace("\r\n", "\n").Replace('\r', '\n');
+                    string[] lines = normalized.Split('\n');
+                    float textScale = (_appliedDpiScale > 0f ? _appliedDpiScale : GetDpiScale()) * (_translationFontScale / 100f);
+                    int indent1 = Math.Max(2, (int)Math.Round(4 * textScale));
+                    int hang1 = Math.Max(8, (int)Math.Round(12 * textScale));
+                    int indent2 = Math.Max(10, (int)Math.Round(18 * textScale));
+                    int hang2 = Math.Max(8, (int)Math.Round(12 * textScale));
+                    Color codeColor = ResolveInlineCodeColor();
+                    Color bulletColor = _palette.TextMuted;
+
+                    bool prevNonEmptyNonBullet = false;
+                    bool prevWasHeading = false;
+
+                    for (int i = 0; i < lines.Length; i++)
+                    {
+                        string rawLine = lines[i];
+                        int wsIdx = 0;
+                        int indentCols = 0;
+                        while (wsIdx < rawLine.Length && (rawLine[wsIdx] == ' ' || rawLine[wsIdx] == '\t'))
+                        {
+                            indentCols += (rawLine[wsIdx] == '\t') ? 2 : 1;
+                            wsIdx++;
+                        }
+                        string trimmedStart = wsIdx > 0 ? rawLine.Substring(wsIdx) : rawLine;
+                        bool isEmptyLine = trimmedStart.Trim().Length == 0;
+
+                        bool isBullet = false;
+                        bool isSubBullet = false;
+                        bool isHeading = false;
+                        string content = rawLine;
+
+                        if (!isEmptyLine)
+                        {
+                            if (trimmedStart.StartsWith("- ", StringComparison.Ordinal) ||
+                                trimmedStart.StartsWith("* ", StringComparison.Ordinal))
+                            {
+                                isBullet = true;
+                                isSubBullet = indentCols >= 2;
+                                content = trimmedStart.Substring(2);
+                            }
+                            else
+                            {
+                                int hashCount = 0;
+                                while (hashCount < trimmedStart.Length && hashCount < 6 && trimmedStart[hashCount] == '#')
+                                {
+                                    hashCount++;
+                                }
+                                if (hashCount > 0 && hashCount < trimmedStart.Length && trimmedStart[hashCount] == ' ')
+                                {
+                                    isHeading = true;
+                                    content = trimmedStart.Substring(hashCount + 1).TrimStart(' ');
+                                }
+                            }
+                        }
+
+                        if (i > 0)
+                        {
+                            if (isBullet && prevNonEmptyNonBullet && !prevWasHeading)
+                            {
+                                AppendStyledSegment("\n", _bodyFont, _palette.TextPrimary);
+                                _outputBox.SelectionStart = _outputBox.TextLength;
+                                _outputBox.SelectionLength = 0;
+                                _outputBox.SelectionIndent = 0;
+                                _outputBox.SelectionHangingIndent = 0;
+                            }
+                            AppendStyledSegment("\n", _bodyFont, _palette.TextPrimary);
+                        }
+
+                        _outputBox.SelectionStart = _outputBox.TextLength;
+                        _outputBox.SelectionLength = 0;
+                        if (isBullet)
+                        {
+                            _outputBox.SelectionIndent = isSubBullet ? indent2 : indent1;
+                            _outputBox.SelectionHangingIndent = isSubBullet ? hang2 : hang1;
+                            AppendStyledSegment(isSubBullet ? "◦ " : "• ", _bodyFont, bulletColor);
+                        }
+                        else
+                        {
+                            _outputBox.SelectionIndent = 0;
+                            _outputBox.SelectionHangingIndent = 0;
+                        }
+
+                        if (!isEmptyLine)
+                        {
+                            AppendInlineMarkdown(content, isHeading, codeColor);
+                        }
+
+                        prevNonEmptyNonBullet = !isEmptyLine && !isBullet;
+                        prevWasHeading = isHeading;
+                    }
+                }
+
+                if (scrollToEnd)
+                {
+                    _outputBox.SelectionStart = _outputBox.TextLength;
+                    _outputBox.SelectionLength = 0;
+                    _outputBox.ScrollToCaret();
+                }
+                else if (resetScrollToTop)
+                {
+                    _outputBox.SelectionStart = 0;
+                    _outputBox.SelectionLength = 0;
+                    _outputBox.ScrollToCaret();
+                }
+                else
+                {
+                    int maxLen = _outputBox.TextLength;
+                    int clampedStart = HelperUtils.Clamp(savedSelStart, 0, maxLen);
+                    int clampedLen = HelperUtils.Clamp(savedSelLen, 0, maxLen - clampedStart);
+                    _outputBox.Select(clampedStart, clampedLen);
+                    if (hasHandle)
+                    {
+                        NativeMethods.SendMessage(_outputBox.Handle, NativeMethods.EM_SETSCROLLPOS, IntPtr.Zero, ref savedScroll);
+                    }
+                }
+            }
+            finally
+            {
+                if (hasHandle)
+                {
+                    NativeMethods.SendMessage(_outputBox.Handle, NativeMethods.WM_SETREDRAW, new IntPtr(1), IntPtr.Zero);
+                    _outputBox.Invalidate();
+                }
+            }
+        }
+
+        private void AppendInlineMarkdown(string line, bool defaultBold, Color codeColor)
+        {
+            if (string.IsNullOrEmpty(line)) return;
+            int plainStart = 0;
+            int i = 0;
+            int len = line.Length;
+            while (i < len)
+            {
+                if (line[i] == '*' && i + 1 < len && line[i + 1] == '*')
+                {
+                    int close = line.IndexOf("**", i + 2, StringComparison.Ordinal);
+                    if (close > i + 2)
+                    {
+                        if (i > plainStart)
+                        {
+                            AppendStyledSegment(line.Substring(plainStart, i - plainStart), defaultBold ? _bodyBoldFont : _bodyFont, _palette.TextPrimary);
+                        }
+                        string inner = line.Substring(i + 2, close - i - 2);
+                        AppendInlineCodeSegments(inner, true, codeColor);
+                        i = close + 2;
+                        plainStart = i;
+                        continue;
+                    }
+                }
+                else if (line[i] == '`')
+                {
+                    int close = line.IndexOf('`', i + 1);
+                    if (close > i + 1)
+                    {
+                        if (i > plainStart)
+                        {
+                            AppendStyledSegment(line.Substring(plainStart, i - plainStart), defaultBold ? _bodyBoldFont : _bodyFont, _palette.TextPrimary);
+                        }
+                        AppendStyledSegment(line.Substring(i + 1, close - i - 1), defaultBold ? _bodyBoldFont : _bodyFont, codeColor);
+                        i = close + 1;
+                        plainStart = i;
+                        continue;
+                    }
+                }
+                i++;
+            }
+            if (plainStart < len)
+            {
+                AppendStyledSegment(line.Substring(plainStart), defaultBold ? _bodyBoldFont : _bodyFont, _palette.TextPrimary);
+            }
+        }
+
+        private void AppendInlineCodeSegments(string text, bool isBold, Color codeColor)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            Font font = isBold ? _bodyBoldFont : _bodyFont;
+            int plainStart = 0;
+            int i = 0;
+            int len = text.Length;
+            while (i < len)
+            {
+                if (text[i] == '`')
+                {
+                    int close = text.IndexOf('`', i + 1);
+                    if (close > i + 1)
+                    {
+                        if (i > plainStart)
+                        {
+                            AppendStyledSegment(text.Substring(plainStart, i - plainStart), font, _palette.TextPrimary);
+                        }
+                        AppendStyledSegment(text.Substring(i + 1, close - i - 1), font, codeColor);
+                        i = close + 1;
+                        plainStart = i;
+                        continue;
+                    }
+                }
+                i++;
+            }
+            if (plainStart < len)
+            {
+                AppendStyledSegment(text.Substring(plainStart), font, _palette.TextPrimary);
+            }
+        }
+
+        private void AppendStyledSegment(string text, Font font, Color color)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            _outputBox.SelectionStart = _outputBox.TextLength;
+            _outputBox.SelectionLength = 0;
+            _outputBox.SelectionFont = font;
+            _outputBox.SelectionColor = color;
+            _outputBox.AppendText(text);
+        }
+
+        internal static string StripMarkdownForSpeech(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            string normalized = text.Replace("\r\n", "\n").Replace('\r', '\n');
+            string[] lines = normalized.Split('\n');
+            StringBuilder sb = new StringBuilder(normalized.Length);
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string trimmedStart = lines[i].TrimStart(' ', '\t');
+                int hCount = 0;
+                while (hCount < trimmedStart.Length && hCount < 6 && trimmedStart[hCount] == '#') hCount++;
+                if (hCount > 0 && hCount < trimmedStart.Length && trimmedStart[hCount] == ' ')
+                {
+                    trimmedStart = trimmedStart.Substring(hCount + 1).TrimStart(' ');
+                }
+                else if (trimmedStart.StartsWith("- ", StringComparison.Ordinal) ||
+                         trimmedStart.StartsWith("* ", StringComparison.Ordinal) ||
+                         trimmedStart.StartsWith("• ", StringComparison.Ordinal) ||
+                         trimmedStart.StartsWith("◦ ", StringComparison.Ordinal))
+                {
+                    trimmedStart = trimmedStart.Substring(2);
+                }
+
+                string cleaned = trimmedStart.Replace("**", "").Replace("`", "");
+                if (sb.Length > 0) sb.Append('\n');
+                sb.Append(cleaned);
+            }
+            return sb.ToString().Trim();
         }
 
         public void BeginTranslation(string tokenId, Rectangle anchorRect, string sourceLabel, string targetCode, string targetLabel, bool canReplace, string sourceText = "", string mode = "translate")
@@ -2050,6 +3206,11 @@ namespace SelectionHelper
             _latestTranslation = "";
             _canReplace = canReplace;
             _isComplete = false;
+            _showingErrorText = false;
+            _mdRenderTimer.Stop();
+            _mdRenderPending = false;
+            _hasRenderedStreamChunk = false;
+            _lastMdRenderTick = 0;
             _ttsActiveTarget = "";
             _ttsLoading = false;
             _ttsLoadingTimer.Stop();
@@ -2057,6 +3218,7 @@ namespace SelectionHelper
 
             bool isPromptOpt = string.Equals(_mode, "optimize_prompt", StringComparison.Ordinal);
             bool isSummary = string.Equals(_mode, "summary", StringComparison.Ordinal);
+            bool isExplain = string.Equals(_mode, "explain", StringComparison.Ordinal);
             _targetBtn.Visible = !isPromptOpt;
             _targetBtn.Enabled = !isPromptOpt;
             if (isPromptOpt)
@@ -2064,6 +3226,13 @@ namespace SelectionHelper
                 _sourceLabel.Text = "✦ 提示词优化";
                 _replaceBtn.Text = "替换提示词";
                 _speakMenu.SetResultNoun("结果");
+            }
+            else if (isExplain)
+            {
+                _sourceLabel.Text = "？ 解释 →";
+                _targetBtn.Text = (string.IsNullOrEmpty(targetLabel) ? _targetCode : targetLabel) + " ▾";
+                _replaceBtn.Text = "替换原文";
+                _speakMenu.SetResultNoun("解释");
             }
             else
             {
@@ -2078,7 +3247,9 @@ namespace SelectionHelper
             _statusIsError = false;
             _statusLabel.ForeColor = _palette.TextMuted;
             _statusLabel.Text = RunningStatusText();
-            _outputBox.Text = "";
+            _outputBox.Clear();
+            _outputBox.SelectionIndent = 0;
+            _outputBox.SelectionHangingIndent = 0;
 
             _replaceBtn.Visible = _canReplace;
             _replaceBtn.Enabled = false;
@@ -2108,11 +3279,28 @@ namespace SelectionHelper
         {
             if (!string.Equals(tokenId, _tokenId, StringComparison.Ordinal)) return;
             if (string.IsNullOrEmpty(delta)) return;
+            _showingErrorText = false;
             _latestTranslation += delta;
-            _outputBox.Text = _latestTranslation;
-            _outputBox.SelectionStart = _outputBox.TextLength;
-            _outputBox.ScrollToCaret();
             _statusLabel.Text = RunningStatusText();
+
+            uint now = unchecked((uint)Environment.TickCount);
+            bool shouldRenderNow = !_hasRenderedStreamChunk ||
+                                   delta.IndexOf('\n') >= 0 ||
+                                   unchecked(now - _lastMdRenderTick) >= 80u;
+            if (shouldRenderNow)
+            {
+                _mdRenderTimer.Stop();
+                _mdRenderPending = false;
+                _hasRenderedStreamChunk = true;
+                _lastMdRenderTick = now;
+                RenderMarkdownToOutputBox(_latestTranslation, true, false);
+            }
+            else if (!_mdRenderPending)
+            {
+                _mdRenderPending = true;
+                _mdRenderTimer.Interval = 90;
+                _mdRenderTimer.Start();
+            }
         }
 
         public void SetStatus(string tokenId, string status)
@@ -2126,9 +3314,14 @@ namespace SelectionHelper
         public void CompleteTranslation(string tokenId, string fullText, bool truncated)
         {
             if (!string.Equals(tokenId, _tokenId, StringComparison.Ordinal)) return;
+            _mdRenderTimer.Stop();
+            _mdRenderPending = false;
+            _hasRenderedStreamChunk = true;
+            _lastMdRenderTick = unchecked((uint)Environment.TickCount);
+            _showingErrorText = false;
             _latestTranslation = fullText ?? _latestTranslation;
             _isComplete = true;
-            _outputBox.Text = _latestTranslation;
+            RenderMarkdownToOutputBox(_latestTranslation, false, true);
             _statusIsError = truncated;
             _statusLabel.ForeColor = truncated ? _palette.DangerBg : _palette.TextMuted;
             _statusLabel.Text = truncated ? TruncatedStatusText() : "完成";
@@ -2145,12 +3338,20 @@ namespace SelectionHelper
         {
             if (!string.IsNullOrEmpty(tokenId) && !string.Equals(tokenId, _tokenId, StringComparison.Ordinal)) return;
             CloseSpeakMenu();
+            _mdRenderTimer.Stop();
+            _mdRenderPending = false;
             _isComplete = false;
+            _showingErrorText = true;
             _langPickerPanel.Visible = false;
             if (disableTargetPicker) _targetBtn.Enabled = false;
             _statusIsError = true;
             _statusLabel.ForeColor = _palette.DangerBg;
             _statusLabel.Text = "失败";
+            _outputBox.Clear();
+            _outputBox.SelectionIndent = 0;
+            _outputBox.SelectionHangingIndent = 0;
+            _outputBox.SelectionFont = _bodyFont;
+            _outputBox.SelectionColor = _palette.TextPrimary;
             _outputBox.Text = error ?? "翻译失败";
             _replaceBtn.Enabled = false;
             _copyBtn.Enabled = false;
@@ -2169,6 +3370,9 @@ namespace SelectionHelper
         public void ClearVolatileSourceAndHide()
         {
             CloseSpeakMenu();
+            _mdRenderTimer.Stop();
+            _mdRenderPending = false;
+            _showingErrorText = false;
             _cardDragging = false;
             _cardUserMoved = false;
             _sourceText = "";
@@ -2228,7 +3432,7 @@ namespace SelectionHelper
             }
 
             bool isSource = string.Equals(target, "source", StringComparison.Ordinal);
-            string text = isSource ? _sourceText : _latestTranslation;
+            string text = isSource ? _sourceText : StripMarkdownForSpeech(_latestTranslation);
             if (string.IsNullOrWhiteSpace(text)) return;
 
             _ttsActiveTarget = isSource ? "source" : "translation";
@@ -2413,10 +3617,12 @@ namespace SelectionHelper
                 HelperUtils.SafeDispose(_copyResetTimer);
                 HelperUtils.SafeDispose(_hoverWatchTimer);
                 HelperUtils.SafeDispose(_ttsLoadingTimer);
+                HelperUtils.SafeDispose(_mdRenderTimer);
                 HelperUtils.SafeDispose(_speakMenu);
                 SafeDisposeFont(_uiFont);
                 SafeDisposeFont(_boldFont);
                 SafeDisposeFont(_bodyFont);
+                SafeDisposeFont(_bodyBoldFont);
                 SafeDisposeFont(_langBtnFont);
             }
             base.Dispose(disposing);

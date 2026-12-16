@@ -21,7 +21,9 @@ namespace SelectionHelper
         public int TranslationFontScale = 100;
         public bool ToolbarFontBold = true;
         public string ToolbarTextColor = "";
-        public string[] ToolbarOrder = new string[] { "translate", "summary", "optimize_prompt", "speak", "copy", "screenshot" };
+        public string[] ToolbarOrder = new string[] { "translate", "copy", "screenshot", "explain", "speak", "summary", "optimize_prompt" };
+        public bool ToolbarHoverEnabled = true;
+        public Dictionary<string, string> ToolbarHoverMap = new Dictionary<string, string>(StringComparer.Ordinal);
         public string ScreenshotSaveDir = "";
         public bool ScreenshotWindowFocusEnabled = true;
         public string ScreenshotHotkey = "Ctrl+Shift+A";
@@ -64,6 +66,10 @@ namespace SelectionHelper
             Languages.Add(new LanguageOption("fr", "Français"));
             Languages.Add(new LanguageOption("de", "Deutsch"));
             Languages.Add(new LanguageOption("es", "Español"));
+
+            ToolbarHoverMap["translate"] = "speak";
+            ToolbarHoverMap["explain"] = "summary";
+            ToolbarHoverMap["copy"] = "optimize_prompt";
         }
     }
 
@@ -882,12 +888,14 @@ namespace SelectionHelper
             }, timeoutMs);
         }
 
+        private const int MaxUiaAncestorDepth = 24;
+
         private static bool ElementBelongsToForeground(AutomationElement el, IntPtr fgHwnd, uint expectedPid)
         {
             try
             {
                 AutomationElement cur = el;
-                for (int i = 0; i < 6 && cur != null; i++)
+                for (int i = 0; i < MaxUiaAncestorDepth && cur != null; i++)
                 {
                     if (cur.Current.ProcessId == (int)expectedPid) return true;
                     // Handle embedded WebView2 / UWP ApplicationFrameHost child windows owned by fgHwnd.
@@ -895,7 +903,7 @@ namespace SelectionHelper
                     if (h != 0)
                     {
                         IntPtr root = NativeMethods.GetAncestor(new IntPtr(h), NativeMethods.GA_ROOT);
-                        if (root == fgHwnd) return true;
+                        return root == fgHwnd;
                     }
                     cur = TreeWalker.ControlViewWalker.GetParent(cur);
                 }
@@ -904,15 +912,224 @@ namespace SelectionHelper
             return false;
         }
 
+        private static bool IsWithinForegroundBoundary(AutomationElement cur, IntPtr fgHwnd, uint expectedPid, out bool isForegroundRoot)
+        {
+            isForegroundRoot = false;
+            int h = cur.Current.NativeWindowHandle;
+            if (h == 0) return true;
+            IntPtr hwnd = new IntPtr(h);
+            if (hwnd == fgHwnd)
+            {
+                isForegroundRoot = true;
+                return true;
+            }
+            IntPtr root = NativeMethods.GetAncestor(hwnd, NativeMethods.GA_ROOT);
+            if (root == fgHwnd) return true;
+            // Allow owned popups/dialogs belonging to the same process while stopping at the desktop (#32769) or foreign apps.
+            return cur.Current.ProcessId == (int)expectedPid;
+        }
+
         private static bool IsElementOrAncestorPassword(AutomationElement el, IntPtr fgHwnd, uint expectedPid)
         {
+            if (el == null || !ElementBelongsToForeground(el, fgHwnd, expectedPid)) return false;
             AutomationElement cur = el;
-            for (int depth = 0; depth <= 4 && cur != null; depth++)
+            for (int depth = 0; depth <= MaxUiaAncestorDepth && cur != null; depth++)
             {
                 try
                 {
-                    if (!ElementBelongsToForeground(cur, fgHwnd, expectedPid)) break;
                     if (cur.Current.IsPassword) return true;
+                    bool isFgRoot;
+                    if (!IsWithinForegroundBoundary(cur, fgHwnd, expectedPid, out isFgRoot)) break;
+                    if (isFgRoot || cur.Current.ControlType == ControlType.Document) break;
+                    cur = TreeWalker.ControlViewWalker.GetParent(cur);
+                }
+                catch
+                {
+                    break;
+                }
+            }
+            return false;
+        }
+
+        private static string GetRuntimeIdKey(AutomationElement el)
+        {
+            try
+            {
+                int[] rid = el.GetRuntimeId();
+                if (rid == null || rid.Length == 0) return null;
+                StringBuilder sb = new StringBuilder(rid.Length * 6);
+                for (int i = 0; i < rid.Length; i++)
+                {
+                    if (i > 0) sb.Append(':');
+                    sb.Append(rid[i]);
+                }
+                return sb.ToString();
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static bool RectIntersectsSelection(System.Windows.Rect hostRect, Rectangle selRect)
+        {
+            if (selRect.IsEmpty || selRect.Width <= 0 || selRect.Height <= 0) return false;
+            if (hostRect.IsEmpty || double.IsNaN(hostRect.X) || hostRect.Width <= 0 || hostRect.Height <= 0) return false;
+            return selRect.Left < hostRect.Right && selRect.Right > hostRect.Left
+                && selRect.Top < hostRect.Bottom && selRect.Bottom > hostRect.Top;
+        }
+
+        private static bool SameAutomationElement(AutomationElement a, AutomationElement b)
+        {
+            if (a == null || b == null) return false;
+            if (object.ReferenceEquals(a, b)) return true;
+            string ka = GetRuntimeIdKey(a);
+            string kb = GetRuntimeIdKey(b);
+            return ka != null && kb != null && string.Equals(ka, kb, StringComparison.Ordinal);
+        }
+
+        private static bool FocusedHasNonEmptyTextSelection(AutomationElement focused)
+        {
+            try
+            {
+                if (focused == null || focused.Current.ControlType != ControlType.Edit) return false;
+                object patObj;
+                if (!focused.TryGetCurrentPattern(TextPattern.Pattern, out patObj)) return false;
+                System.Windows.Automation.Text.TextPatternRange[] ranges = ((TextPattern)patObj).GetSelection();
+                if (ranges == null || ranges.Length == 0) return false;
+                // Hermes privacy bound: read at most 8 characters purely to verify selection is non-whitespace; never store.
+                return !string.IsNullOrWhiteSpace(ranges[0].GetText(8));
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string ResolveMatchedEditability(
+            AutomationElement leaf,
+            AutomationElement tpHost,
+            AutomationElement focused,
+            bool focusedBelongsToFg,
+            Rectangle selectionRect)
+        {
+            // If the selection physically resides inside an editable focused control (e.g. drag released slightly outside an input box), preserve editable status.
+            if (focusedBelongsToFg && focused != null)
+            {
+                try
+                {
+                    string focusedEd = ClassifyUiaElementEditability(focused);
+                    if (focusedEd == "editable")
+                    {
+                        if (SameAutomationElement(focused, tpHost) ||
+                            RectIntersectsSelection(focused.Current.BoundingRectangle, selectionRect) ||
+                            (selectionRect.IsEmpty && FocusedHasNonEmptyTextSelection(focused)))
+                        {
+                            return "editable";
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            if (leaf != null)
+            {
+                string leafEd = ClassifyUiaElementEditability(leaf);
+                if (leafEd != "unknown") return leafEd;
+            }
+            if (tpHost != null && !SameAutomationElement(tpHost, leaf))
+            {
+                string hostEd = ClassifyUiaElementEditability(tpHost);
+                if (hostEd != "unknown") return hostEd;
+            }
+            return "unknown";
+        }
+
+        private static bool TryInspectTextPatternAncestors(
+            AutomationElement start,
+            IntPtr fgHwnd,
+            uint expectedPid,
+            AutomationElement focused,
+            bool focusedBelongsToFg,
+            bool markTextPatternSupported,
+            bool readFullText,
+            HashSet<string> visitedPatterns,
+            UiaInspectResult res,
+            out bool hitPassword,
+            out bool checkedAnyPattern)
+        {
+            hitPassword = false;
+            checkedAnyPattern = false;
+            AutomationElement cur = start;
+            for (int depth = 0; depth <= MaxUiaAncestorDepth && cur != null; depth++)
+            {
+                try
+                {
+                    if (cur.Current.IsPassword)
+                    {
+                        hitPassword = true;
+                        return false;
+                    }
+                    bool isFgRoot;
+                    if (!IsWithinForegroundBoundary(cur, fgHwnd, expectedPid, out isFgRoot)) break;
+
+                    object patObj;
+                    if (cur.TryGetCurrentPattern(TextPattern.Pattern, out patObj))
+                    {
+                        checkedAnyPattern = true;
+                        if (markTextPatternSupported)
+                        {
+                            res.TextPatternSupported = true;
+                        }
+                        string ridKey = GetRuntimeIdKey(cur);
+                        bool alreadyChecked = ridKey != null && !visitedPatterns.Add(ridKey);
+                        if (!alreadyChecked)
+                        {
+                            TextPattern tp = (TextPattern)patObj;
+                            if (!readFullText)
+                            {
+                                System.Windows.Automation.Text.TextPatternRange[] ranges = tp.GetSelection();
+                                if (ranges != null && ranges.Length > 0)
+                                {
+                                    // Hermes privacy bound: read at most 8 characters purely to verify selection is non-whitespace; never store.
+                                    string sample = ranges[0].GetText(8);
+                                    if (!string.IsNullOrWhiteSpace(sample))
+                                    {
+                                        Rectangle bounds = ExtractSelectionBounds(ranges[0]);
+                                        res.HasSelection = true;
+                                        res.Strategy = "uia";
+                                        res.SelectionRect = bounds;
+                                        res.Editability = ResolveMatchedEditability(start, cur, focused, focusedBelongsToFg, bounds);
+                                        return true;
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                string text = ReadTextFromPattern(tp);
+                                if (!string.IsNullOrWhiteSpace(text))
+                                {
+                                    Rectangle bounds = Rectangle.Empty;
+                                    try
+                                    {
+                                        System.Windows.Automation.Text.TextPatternRange[] ranges = tp.GetSelection();
+                                        if (ranges != null && ranges.Length > 0) bounds = ExtractSelectionBounds(ranges[0]);
+                                    }
+                                    catch { }
+                                    res.HasSelection = true;
+                                    res.Text = text;
+                                    res.Strategy = "uia";
+                                    res.Editability = ResolveMatchedEditability(start, cur, focused, focusedBelongsToFg, bounds);
+                                    return true;
+                                }
+                            }
+                        }
+
+                        // Once we have inspected the enclosing Document, avoid climbing into outer host chrome Panes.
+                        if (cur.Current.ControlType == ControlType.Document) break;
+                    }
+
+                    if (isFgRoot) break;
                     cur = TreeWalker.ControlViewWalker.GetParent(cur);
                 }
                 catch
@@ -939,16 +1156,25 @@ namespace SelectionHelper
             try { focused = AutomationElement.FocusedElement; } catch { }
             try { atPoint = AutomationElement.FromPoint(new System.Windows.Point(upPt.X, upPt.Y)); } catch { }
 
-            AutomationElement[] candidates = new AutomationElement[] { focused, atPoint };
             // First check password protection across ALL candidates and ancestors before accepting any selection.
-            for (int i = 0; i < candidates.Length; i++)
+            if (IsElementOrAncestorPassword(focused, fgHwnd, expectedPid) ||
+                IsElementOrAncestorPassword(atPoint, fgHwnd, expectedPid))
             {
-                if (candidates[i] != null && IsElementOrAncestorPassword(candidates[i], fgHwnd, expectedPid))
-                {
-                    res.IsPassword = true;
-                    return res;
-                }
+                res.IsPassword = true;
+                return res;
             }
+
+            bool atPointBelongs = atPoint != null && ElementBelongsToForeground(atPoint, fgHwnd, expectedPid);
+            bool focusedBelongs = focused != null && ElementBelongsToForeground(focused, fgHwnd, expectedPid);
+
+            // Check atPoint before focused so read-only chat/document selections are not shadowed by an unrelated focused input box.
+            AutomationElement[] candidates = new AutomationElement[]
+            {
+                atPointBelongs ? atPoint : null,
+                focusedBelongs ? focused : null
+            };
+            HashSet<string> visitedPatterns = new HashSet<string>(StringComparer.Ordinal);
+            bool atPointCheckedTextPattern = false;
 
             for (int i = 0; i < candidates.Length; i++)
             {
@@ -956,12 +1182,7 @@ namespace SelectionHelper
                 if (el == null) continue;
                 try
                 {
-                    if (!ElementBelongsToForeground(el, fgHwnd, expectedPid)) continue;
-                    if (res.Editability == "unknown")
-                    {
-                        res.Editability = ClassifyUiaElementEditability(el);
-                    }
-                    if (!readFullText)
+                    if (!readFullText && (i == 0 || !atPointBelongs))
                     {
                         object valObj;
                         if (el.TryGetCurrentPattern(ValuePattern.Pattern, out valObj))
@@ -976,52 +1197,37 @@ namespace SelectionHelper
                     }
 
                     bool hitPassword;
-                    TextPattern tp = FindTextPattern(el, fgHwnd, expectedPid, 4, out hitPassword);
+                    bool checkedAnyPattern;
+                    bool markTpSupported = (i == 0 || !atPointBelongs);
+                    if (TryInspectTextPatternAncestors(el, fgHwnd, expectedPid, focused, focusedBelongs, markTpSupported, readFullText, visitedPatterns, res, out hitPassword, out checkedAnyPattern))
+                    {
+                        return res;
+                    }
                     if (hitPassword)
                     {
                         res.IsPassword = true;
                         return res;
                     }
-                    if (tp != null)
+                    if (i == 0 && checkedAnyPattern)
                     {
-                        res.TextPatternSupported = true;
-                        if (!readFullText)
-                        {
-                            System.Windows.Automation.Text.TextPatternRange[] ranges = tp.GetSelection();
-                            if (ranges != null && ranges.Length > 0)
-                            {
-                                // Hermes privacy bound: read at most 8 characters purely to verify selection is non-whitespace; never store.
-                                string sample = ranges[0].GetText(8);
-                                if (!string.IsNullOrWhiteSpace(sample))
-                                {
-                                    res.HasSelection = true;
-                                    res.Strategy = "uia";
-                                    res.SelectionRect = ExtractSelectionBounds(ranges[0]);
-                                    return res;
-                                }
-                            }
-                        }
-                        else
-                        {
-                            string text = ReadTextFromPattern(tp);
-                            if (!string.IsNullOrWhiteSpace(text))
-                            {
-                                res.HasSelection = true;
-                                res.Text = text;
-                                res.Strategy = "uia";
-                                return res;
-                            }
-                        }
+                        atPointCheckedTextPattern = true;
                     }
                 }
                 catch { }
             }
 
-            // Targeted bounded descendant scan for XAML Islands / WinUI hosts (e.g. Windows Terminal TermControl)
-            // where FromPoint hits the outer hosting window instead of the inner TextPattern control.
-            if (allowDescendantScan && !res.HasSelection)
+            if (res.Editability == "unknown")
             {
-                InspectTextPatternDescendants(fgHwnd, expectedPid, downPt, upPt, trigger, isTerminal, readFullText, res);
+                if (atPointBelongs) res.Editability = ClassifyUiaElementEditability(atPoint);
+                if (res.Editability == "unknown" && focusedBelongs) res.Editability = ClassifyUiaElementEditability(focused);
+            }
+
+            // Targeted bounded descendant scan for XAML Islands / WinUI hosts (e.g. Windows Terminal TermControl)
+            // or multi-webview Electron apps where FromPoint hits an outer container instead of the inner TextPattern host.
+            // Skip when atPoint already resolved and checked its own TextPattern host (avoiding stale selections in background tabs).
+            if (allowDescendantScan && !res.HasSelection && (isTerminal || !atPointCheckedTextPattern))
+            {
+                InspectTextPatternDescendants(fgHwnd, expectedPid, downPt, upPt, trigger, isTerminal, readFullText, atPointBelongs ? atPoint : null, focusedBelongs ? focused : null, res);
             }
             return res;
         }
@@ -1130,6 +1336,38 @@ namespace SelectionHelper
                 }
             }
 
+            // Query non-leaf TextPattern hosts first in one UIA pass so multi-webview Electron/Chromium apps
+            // are not truncated by hundreds of ControlType.Text leaves while still discovering WinUI/WPF custom hosts.
+            Condition nonTextTpCond = new AndCondition(
+                new PropertyCondition(AutomationElement.IsTextPatternAvailableProperty, true),
+                new NotCondition(new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text)));
+            AutomationElementCollection nonTextFound = root.FindAll(TreeScope.Descendants, nonTextTpCond);
+            if (nonTextFound != null && nonTextFound.Count > 0)
+            {
+                List<AutomationElement> secondary = new List<AutomationElement>();
+                int scanLimit = Math.Min(nonTextFound.Count, 64);
+                for (int i = 0; i < scanLimit; i++)
+                {
+                    AutomationElement item = nonTextFound[i];
+                    ControlType ct = null;
+                    try { ct = item.Current.ControlType; } catch { }
+                    if (ct == ControlType.Document || ct == ControlType.Edit || ct == ControlType.ComboBox)
+                    {
+                        list.Add(item);
+                        if (list.Count >= 24) return list;
+                    }
+                    else if (secondary.Count < 24)
+                    {
+                        secondary.Add(item);
+                    }
+                }
+                for (int i = 0; i < secondary.Count && list.Count < 24; i++)
+                {
+                    list.Add(secondary[i]);
+                }
+                if (list.Count > 0) return list;
+            }
+
             AutomationElementCollection found = root.FindAll(
                 TreeScope.Descendants,
                 new PropertyCondition(AutomationElement.IsTextPatternAvailableProperty, true));
@@ -1149,6 +1387,8 @@ namespace SelectionHelper
             string trigger,
             bool isTerminal,
             bool readFullText,
+            AutomationElement atPoint,
+            AutomationElement focused,
             UiaInspectResult res)
         {
             try
@@ -1158,6 +1398,7 @@ namespace SelectionHelper
 
                 Rectangle fallbackRect = Rectangle.Empty;
                 string fallbackText = null;
+                string fallbackEditability = "unknown";
                 bool foundFallback = false;
                 TextPattern pointTerminalPattern = null;
 
@@ -1169,7 +1410,7 @@ namespace SelectionHelper
                     {
                         if (!ElementBelongsToForeground(el, fgHwnd, expectedPid)) continue;
                         bool hitPoint = RectContainsPoint(el.Current.BoundingRectangle, upPt);
-                        if (el.Current.IsPassword)
+                        if (IsElementOrAncestorPassword(el, fgHwnd, expectedPid))
                         {
                             if (hitPoint)
                             {
@@ -1183,7 +1424,10 @@ namespace SelectionHelper
                         object patObj;
                         if (!el.TryGetCurrentPattern(TextPattern.Pattern, out patObj)) continue;
                         TextPattern tp = (TextPattern)patObj;
-                        res.TextPatternSupported = true;
+                        if (hitPoint)
+                        {
+                            res.TextPatternSupported = true;
+                        }
                         if (isTerminal && hitPoint && pointTerminalPattern == null)
                         {
                             pointTerminalPattern = tp;
@@ -1198,18 +1442,20 @@ namespace SelectionHelper
                             if (string.IsNullOrWhiteSpace(sample)) continue;
 
                             Rectangle bounds = ExtractSelectionBounds(ranges[0]);
+                            string ed = ResolveMatchedEditability(atPoint, el, focused, focused != null, bounds);
                             if (hitPoint)
                             {
                                 res.HasSelection = true;
                                 res.Strategy = "uia";
                                 res.SelectionRect = bounds;
-                                if (res.Editability == "unknown") res.Editability = ClassifyUiaElementEditability(el);
+                                if (ed != "unknown") res.Editability = ed;
                                 return;
                             }
                             if (!foundFallback)
                             {
                                 foundFallback = true;
                                 fallbackRect = bounds;
+                                fallbackEditability = ed;
                             }
                         }
                         else
@@ -1219,17 +1465,27 @@ namespace SelectionHelper
                             string cleaned = isTerminal ? CleanTerminalText(text) : text;
                             if (string.IsNullOrEmpty(cleaned)) continue;
 
+                            Rectangle bounds = Rectangle.Empty;
+                            try
+                            {
+                                System.Windows.Automation.Text.TextPatternRange[] ranges = tp.GetSelection();
+                                if (ranges != null && ranges.Length > 0) bounds = ExtractSelectionBounds(ranges[0]);
+                            }
+                            catch { }
+                            string ed = ResolveMatchedEditability(atPoint, el, focused, focused != null, bounds);
                             if (hitPoint)
                             {
                                 res.HasSelection = true;
                                 res.Text = cleaned;
                                 res.Strategy = "uia";
+                                if (ed != "unknown") res.Editability = ed;
                                 return;
                             }
                             if (!foundFallback)
                             {
                                 foundFallback = true;
                                 fallbackText = cleaned;
+                                fallbackEditability = ed;
                             }
                         }
                     }
@@ -1273,6 +1529,7 @@ namespace SelectionHelper
                 {
                     res.HasSelection = true;
                     res.Strategy = "uia";
+                    if (fallbackEditability != "unknown") res.Editability = fallbackEditability;
                     if (!readFullText)
                     {
                         res.SelectionRect = fallbackRect;
@@ -1284,35 +1541,6 @@ namespace SelectionHelper
                 }
             }
             catch { }
-        }
-
-        private static TextPattern FindTextPattern(AutomationElement start, IntPtr fgHwnd, uint expectedPid, int maxDepth, out bool hitPassword)
-        {
-            hitPassword = false;
-            AutomationElement cur = start;
-            for (int depth = 0; depth <= maxDepth && cur != null; depth++)
-            {
-                try
-                {
-                    if (!ElementBelongsToForeground(cur, fgHwnd, expectedPid)) break;
-                    if (cur.Current.IsPassword)
-                    {
-                        hitPassword = true;
-                        return null;
-                    }
-                    object patObj;
-                    if (cur.TryGetCurrentPattern(TextPattern.Pattern, out patObj))
-                    {
-                        return (TextPattern)patObj;
-                    }
-                    cur = TreeWalker.ControlViewWalker.GetParent(cur);
-                }
-                catch
-                {
-                    break;
-                }
-            }
-            return null;
         }
 
         private static Rectangle ValidateSelectionRect(Rectangle rect, Point fallbackPt)
@@ -1355,18 +1583,25 @@ namespace SelectionHelper
                         return "editable";
                     return "unknown";
                 }
-                if (ct == ControlType.Text || ct == ControlType.Hyperlink)
+                if (ct == ControlType.Text || ct == ControlType.Hyperlink || ct == ControlType.ListItem)
                 {
-                    // Walk up 2 levels to see if this text leaf sits inside an Edit or editable Document (contenteditable).
+                    // Walk up up to 4 levels to see if this leaf sits inside an Edit or editable ValuePattern control (e.g. role="combobox" contenteditable).
                     AutomationElement parent = TreeWalker.ControlViewWalker.GetParent(el);
-                    for (int i = 0; i < 3 && parent != null; i++)
+                    for (int i = 0; i < 4 && parent != null; i++)
                     {
-                        if (parent.Current.ControlType == ControlType.Edit)
+                        ControlType pct = parent.Current.ControlType;
+                        if (pct == ControlType.Document || pct == ControlType.Window) break;
+                        if (pct == ControlType.Edit)
                         {
                             object pv;
                             if (parent.TryGetCurrentPattern(ValuePattern.Pattern, out pv))
                                 return ((ValuePattern)pv).Current.IsReadOnly ? "readonly" : "editable";
                             return "editable";
+                        }
+                        object pVal;
+                        if (parent.TryGetCurrentPattern(ValuePattern.Pattern, out pVal))
+                        {
+                            if (!((ValuePattern)pVal).Current.IsReadOnly) return "editable";
                         }
                         parent = TreeWalker.ControlViewWalker.GetParent(parent);
                     }

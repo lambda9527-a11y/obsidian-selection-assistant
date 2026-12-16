@@ -100,8 +100,12 @@ namespace SelectionHelper
         public const int DWMWA_BORDER_COLOR = 34;
         public const int DWMWCP_ROUND = 2;
         public const int CS_DROPSHADOW = 0x00020000;
+        public const uint WM_SETREDRAW = 0x000B;
         public const uint EM_GETSCROLLPOS = 0x04DD;
         public const uint EM_SETSCROLLPOS = 0x04DE;
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        public static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         public static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, ref POINT lParam);

@@ -22,6 +22,7 @@ import {
 	NdjsonLineParser,
 	normalizeHexColor,
 	normalizeProcessList,
+	normalizeToolbarHoverMap,
 	normalizeToolbarOrder,
 } from "./policy.ts";
 import type {
@@ -267,6 +268,8 @@ export class HelperBridge {
 			toolbarFontBold: Boolean(settings.toolbarFontBold),
 			toolbarTextColor: normalizeHexColor(settings.toolbarTextColor),
 			toolbarOrder: normalizeToolbarOrder(settings.toolbarOrder),
+			toolbarHoverEnabled: Boolean(settings.toolbarHoverEnabled),
+			toolbarHoverMap: normalizeToolbarHoverMap(settings.toolbarHoverMap),
 			skinId: activeSkin ? activeSkin.id : "default",
 			skinPalette: activeSkin ? activeSkin.colors : null,
 			screenshotSaveDir: effectiveDir,

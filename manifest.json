@@ -1,7 +1,7 @@
 {
 	"id": "selection-assistant",
 	"name": "Selection Assistant",
-	"version": "1.0.2",
+	"version": "1.0.4",
 	"minAppVersion": "1.11.4",
 	"description": "Global Windows floating selection toolbar for streaming AI translation (with in-place replacement & dictionary cards), explanation, summary, prompt optimization, offline neural TTS, and smart/scrolling screenshots.",
 	"author": "lambda9527-a11y",

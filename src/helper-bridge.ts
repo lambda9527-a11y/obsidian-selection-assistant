@@ -4,7 +4,9 @@ import path from "node:path";
 import { FileSystemAdapter, type App } from "obsidian";
 import {
 	DEFAULT_SCREENSHOT_HOTKEY,
+	normalizeOptionalHotkeyString,
 	parseHotkeySpec,
+	parseOptionalHotkeySpec,
 	resolveDefaultPicturesDir,
 	resolveEffectiveScreenshotDir,
 } from "./capture-paths.ts";
@@ -22,6 +24,7 @@ import {
 	NdjsonLineParser,
 	normalizeHexColor,
 	normalizeProcessList,
+	normalizeScreenshotTranslateEngine,
 	normalizeToolbarHoverMap,
 	normalizeToolbarOrder,
 } from "./policy.ts";
@@ -42,6 +45,8 @@ export interface HelperStatusSnapshot {
 	mouseHookActive: boolean;
 	kbdHookActive: boolean;
 	voices: VoiceInfo[];
+	ocrAvailable: boolean;
+	ocrLanguages: string[];
 	defaultPicturesDir: string;
 	lastError: string;
 	exePath: string;
@@ -58,11 +63,79 @@ export interface HelperBridgeCallbacks {
 const MAX_AUTO_RESTARTS = 3;
 const RESTART_BACKOFF_MS = [1000, 3000, 6000];
 
+export function buildConfigurePayload(
+	settings: SelectionAssistantSettings,
+	theme: "dark" | "light",
+	defaultPicturesDir: string,
+): Record<string, unknown> {
+	const parsedHotkey = typeof settings.screenshotHotkey === "string" ? parseHotkeySpec(settings.screenshotHotkey) : null;
+	const hotkeySpec = parsedHotkey?.valid ? parsedHotkey : parseHotkeySpec(DEFAULT_SCREENSHOT_HOTKEY);
+	const screenshotHotkeyNorm = hotkeySpec.valid ? hotkeySpec.normalized : DEFAULT_SCREENSHOT_HOTKEY;
+	const normalizedTranslateHotkey = normalizeOptionalHotkeyString(
+		settings.screenshotTranslateHotkey,
+		screenshotHotkeyNorm,
+	);
+	const translateHotkeySpec = parseOptionalHotkeySpec(normalizedTranslateHotkey);
+	const effectiveDir = resolveEffectiveScreenshotDir(settings.screenshotSaveDir, defaultPicturesDir);
+	const activeSkin = resolveActiveSkinPreset(settings.skinCategory, settings.eastSkinId, settings.westSkinId);
+	const sherpaResolved = resolveActiveSherpaPayload(settings);
+	return {
+		type: "configure",
+		enabled: settings.enabled,
+		dragEnabled: settings.dragEnabled,
+		dblClickEnabled: settings.dblClickEnabled,
+		compatFallbackEnabled: settings.compatFallbackEnabled,
+		blacklist: normalizeProcessList(settings.blacklist),
+		terminals: DEFAULT_TERMINALS,
+		ttsVoice: settings.ttsVoice,
+		ttsRate: settings.ttsRate,
+		ttsVolume: settings.ttsVolume,
+		sherpaTts: sherpaResolved.payload,
+		toolbarScale: clampScale(settings.toolbarScale, MIN_TOOLBAR_SCALE, MAX_TOOLBAR_SCALE, DEFAULT_SETTINGS.toolbarScale),
+		translationFontScale: clampScale(
+			settings.translationFontScale,
+			MIN_FONT_SCALE,
+			MAX_FONT_SCALE,
+			DEFAULT_SETTINGS.translationFontScale,
+		),
+		toolbarFontBold: Boolean(settings.toolbarFontBold),
+		toolbarTextColor: normalizeHexColor(settings.toolbarTextColor),
+		toolbarOrder: normalizeToolbarOrder(settings.toolbarOrder),
+		toolbarHoverEnabled: Boolean(settings.toolbarHoverEnabled),
+		toolbarHoverMap: normalizeToolbarHoverMap(settings.toolbarHoverMap),
+		skinId: activeSkin ? activeSkin.id : "default",
+		skinPalette: activeSkin ? activeSkin.colors : null,
+		screenshotSaveDir: effectiveDir,
+		screenshotWindowFocusEnabled: settings.screenshotWindowFocusEnabled,
+		screenshotHotkey: screenshotHotkeyNorm,
+		screenshotHotkeyCtrl: hotkeySpec.ctrl,
+		screenshotHotkeyAlt: hotkeySpec.alt,
+		screenshotHotkeyShift: hotkeySpec.shift,
+		screenshotHotkeyWin: hotkeySpec.win,
+		screenshotHotkeyVk: hotkeySpec.vk,
+		screenshotHotkeyDirectCapture: settings.screenshotHotkeyDirectCapture,
+		screenshotTranslateEngine: normalizeScreenshotTranslateEngine(settings.screenshotTranslateEngine),
+		screenshotOcrLanguage: (settings.screenshotOcrLanguage ?? "").trim() || "auto",
+		screenshotTranslateSaveImage: Boolean(settings.screenshotTranslateSaveImage),
+		screenshotTranslateHotkey: translateHotkeySpec.normalized,
+		screenshotTranslateHotkeyCtrl: translateHotkeySpec.ctrl,
+		screenshotTranslateHotkeyAlt: translateHotkeySpec.alt,
+		screenshotTranslateHotkeyShift: translateHotkeySpec.shift,
+		screenshotTranslateHotkeyWin: translateHotkeySpec.win,
+		screenshotTranslateHotkeyVk: translateHotkeySpec.vk,
+		primaryTargetLanguage: settings.primaryTargetLanguage,
+		secondaryTargetLanguage: settings.secondaryTargetLanguage,
+		altRightClickToolbarEnabled: settings.altRightClickToolbarEnabled,
+		theme,
+		languages: QUICK_CARD_LANGUAGES.map((l) => ({ code: l.code, label: l.label })),
+	};
+}
+
 export class HelperBridge {
 	private readonly app: App;
 	private readonly pluginId: string;
 	private readonly callbacks: HelperBridgeCallbacks;
-	private readonly parser = new NdjsonLineParser();
+	private readonly parser: NdjsonLineParser;
 
 	private proc: ChildProcessWithoutNullStreams | null = null;
 	private intentionalStop = false;
@@ -78,6 +151,8 @@ export class HelperBridge {
 		mouseHookActive: false,
 		kbdHookActive: false,
 		voices: [],
+		ocrAvailable: false,
+		ocrLanguages: [],
 		defaultPicturesDir: resolveDefaultPicturesDir(),
 		lastError: "",
 		exePath: "",
@@ -96,6 +171,9 @@ export class HelperBridge {
 		this.app = app;
 		this.pluginId = pluginId;
 		this.callbacks = callbacks;
+		this.parser = new NdjsonLineParser(() => {
+			this.callbacks.onDiagnostic("error", "ndjson-line-overflow");
+		});
 		this.status.exePath = this.resolveHelperPath();
 	}
 
@@ -103,6 +181,7 @@ export class HelperBridge {
 		return {
 			...this.status,
 			voices: [...this.status.voices],
+			ocrLanguages: [...this.status.ocrLanguages],
 			sherpaStatus: { ...this.status.sherpaStatus },
 		};
 	}
@@ -168,8 +247,21 @@ export class HelperBridge {
 		});
 
 		let stderrTail = "";
+		let stderrLineBuf = "";
 		child.stderr.on("data", (chunk: string) => {
+			if (this.proc !== child) return;
 			stderrTail = (stderrTail + chunk).slice(-400);
+			stderrLineBuf = (stderrLineBuf + chunk).slice(-4096);
+			const lines = stderrLineBuf.split(/\r?\n/);
+			stderrLineBuf = lines.pop() ?? "";
+			for (const rawLine of lines) {
+				const line = rawLine.trim();
+				if (!line) continue;
+				if (line.startsWith("[ui-exception]") || line.startsWith("[unhandled]")) {
+					console.error("[selection-assistant helper]", line);
+					this.callbacks.onDiagnostic("error", `helper:${line.slice(0, 100)}`);
+				}
+			}
 		});
 
 		child.on("error", (err) => {
@@ -241,50 +333,7 @@ export class HelperBridge {
 	configure(settings: SelectionAssistantSettings, theme: "dark" | "light"): void {
 		this.latestSettings = settings;
 		this.latestTheme = theme;
-		const parsedHotkey = typeof settings.screenshotHotkey === "string" ? parseHotkeySpec(settings.screenshotHotkey) : null;
-		const hotkeySpec = parsedHotkey?.valid ? parsedHotkey : parseHotkeySpec(DEFAULT_SCREENSHOT_HOTKEY);
-		const effectiveDir = resolveEffectiveScreenshotDir(settings.screenshotSaveDir, this.status.defaultPicturesDir);
-		const activeSkin = resolveActiveSkinPreset(settings.skinCategory, settings.eastSkinId, settings.westSkinId);
-		const sherpaResolved = resolveActiveSherpaPayload(settings);
-		this.send({
-			type: "configure",
-			enabled: settings.enabled,
-			dragEnabled: settings.dragEnabled,
-			dblClickEnabled: settings.dblClickEnabled,
-			compatFallbackEnabled: settings.compatFallbackEnabled,
-			blacklist: normalizeProcessList(settings.blacklist),
-			terminals: DEFAULT_TERMINALS,
-			ttsVoice: settings.ttsVoice,
-			ttsRate: settings.ttsRate,
-			ttsVolume: settings.ttsVolume,
-			sherpaTts: sherpaResolved.payload,
-			toolbarScale: clampScale(settings.toolbarScale, MIN_TOOLBAR_SCALE, MAX_TOOLBAR_SCALE, DEFAULT_SETTINGS.toolbarScale),
-			translationFontScale: clampScale(
-				settings.translationFontScale,
-				MIN_FONT_SCALE,
-				MAX_FONT_SCALE,
-				DEFAULT_SETTINGS.translationFontScale,
-			),
-			toolbarFontBold: Boolean(settings.toolbarFontBold),
-			toolbarTextColor: normalizeHexColor(settings.toolbarTextColor),
-			toolbarOrder: normalizeToolbarOrder(settings.toolbarOrder),
-			toolbarHoverEnabled: Boolean(settings.toolbarHoverEnabled),
-			toolbarHoverMap: normalizeToolbarHoverMap(settings.toolbarHoverMap),
-			skinId: activeSkin ? activeSkin.id : "default",
-			skinPalette: activeSkin ? activeSkin.colors : null,
-			screenshotSaveDir: effectiveDir,
-			screenshotWindowFocusEnabled: settings.screenshotWindowFocusEnabled,
-			screenshotHotkey: hotkeySpec.valid ? hotkeySpec.normalized : DEFAULT_SCREENSHOT_HOTKEY,
-			screenshotHotkeyCtrl: hotkeySpec.ctrl,
-			screenshotHotkeyAlt: hotkeySpec.alt,
-			screenshotHotkeyShift: hotkeySpec.shift,
-			screenshotHotkeyWin: hotkeySpec.win,
-			screenshotHotkeyVk: hotkeySpec.vk,
-			screenshotHotkeyDirectCapture: settings.screenshotHotkeyDirectCapture,
-			altRightClickToolbarEnabled: settings.altRightClickToolbarEnabled,
-			theme,
-			languages: QUICK_CARD_LANGUAGES.map((l) => ({ code: l.code, label: l.label })),
-		});
+		this.send(buildConfigurePayload(settings, theme, this.status.defaultPicturesDir));
 	}
 
 	pickFolder(initialDir: string): Promise<string | null> {
@@ -334,12 +383,17 @@ export class HelperBridge {
 			case "ready": {
 				this.restartAttempts = 0;
 				const resolvedPics = resolveDefaultPicturesDir({ helperPicturesDir: ev.defaultPicturesDir });
+				const ocrLanguages = Array.isArray(ev.ocrLanguages)
+					? ev.ocrLanguages.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+					: [];
 				this.updateStatus({
 					state: "running",
 					pid: ev.pid,
 					mouseHookActive: ev.mouseHookActive,
 					kbdHookActive: ev.kbdHookActive,
 					voices: Array.isArray(ev.voices) ? ev.voices : [],
+					ocrAvailable: Boolean(ev.ocrAvailable),
+					ocrLanguages,
 					defaultPicturesDir: resolvedPics,
 					lastError: "",
 				});

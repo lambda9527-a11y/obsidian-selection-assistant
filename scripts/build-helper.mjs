@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync } from "node:fs";
 import path from "node:path";
 
 const projectRoot = process.cwd();
@@ -17,6 +17,57 @@ function toWinPath(p) {
 	return isWin ? resolved : execFileSync("wslpath", ["-w", resolved], { encoding: "utf8" }).trim();
 }
 
+function toHostPathFromWin(winPath) {
+	if (isWin) return winPath;
+	const m = /^([A-Za-z]):\\(.*)$/.exec(winPath);
+	if (m) {
+		return `/mnt/${m[1].toLowerCase()}/${m[2].replace(/\\/g, "/")}`;
+	}
+	return execFileSync("wslpath", ["-u", winPath], { encoding: "utf8" }).trim();
+}
+
+const runtimeDll = "C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\System.Runtime.dll";
+const systemWinMdRefs = [
+	"C:\\Windows\\System32\\WinMetadata\\Windows.Foundation.winmd",
+	"C:\\Windows\\System32\\WinMetadata\\Windows.Globalization.winmd",
+	"C:\\Windows\\System32\\WinMetadata\\Windows.Graphics.winmd",
+	"C:\\Windows\\System32\\WinMetadata\\Windows.Media.winmd",
+	"C:\\Windows\\System32\\WinMetadata\\Windows.Storage.winmd",
+];
+
+function resolveWinRtRefs() {
+	if (!existsSync(toHostPathFromWin(runtimeDll))) {
+		throw new Error(`Missing required .NET runtime reference on build host: ${runtimeDll}`);
+	}
+	const missingSystemWinMd = systemWinMdRefs.filter((refPath) => !existsSync(toHostPathFromWin(refPath)));
+	if (missingSystemWinMd.length === 0) {
+		return [runtimeDll, ...systemWinMdRefs];
+	}
+
+	// Fallback for CI runners (e.g. Windows Server) where Windows SDK UnionMetadata provides Windows.winmd.
+	const kitsRootWin = "C:\\Program Files (x86)\\Windows Kits\\10\\UnionMetadata";
+	const kitsRootHost = toHostPathFromWin(kitsRootWin);
+	if (existsSync(kitsRootHost)) {
+		const versions = readdirSync(kitsRootHost).sort().reverse();
+		for (const ver of versions) {
+			const candidateWin = `${kitsRootWin}\\${ver}\\Windows.winmd`;
+			if (existsSync(toHostPathFromWin(candidateWin))) {
+				return [runtimeDll, candidateWin];
+			}
+		}
+		const flatCandidateWin = `${kitsRootWin}\\Windows.winmd`;
+		if (existsSync(toHostPathFromWin(flatCandidateWin))) {
+			return [runtimeDll, flatCandidateWin];
+		}
+	}
+
+	throw new Error(
+		`Missing required Windows WinRT metadata references on build host:\n${missingSystemWinMd.map((p) => `  - ${p}`).join("\n")}`,
+	);
+}
+
+const winRtRefs = resolveWinRtRefs();
+
 const helperDirWin = toWinPath(path.join(projectRoot, "helper")).replace(/\\+$/, "");
 const sources = [
 	"NativeMethods.cs",
@@ -28,6 +79,7 @@ const sources = [
 	"SelectionEngine.cs",
 	"OverlayUI.cs",
 	"CaptureEngine.cs",
+	"WinRtOcrEngine.cs",
 	"ContentRegionDetector.cs",
 	"SubRegionScanner.cs",
 	"ScrollStitcher.cs",
@@ -53,6 +105,7 @@ const args = [
 	`-r:${wpfDir}\\UIAutomationClient.dll`,
 	`-r:${wpfDir}\\UIAutomationTypes.dll`,
 	`-r:${wpfDir}\\WindowsBase.dll`,
+	...winRtRefs.map((refPath) => `-r:${refPath}`),
 	...sources,
 ];
 

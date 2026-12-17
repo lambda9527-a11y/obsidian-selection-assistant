@@ -2,14 +2,24 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 namespace SelectionHelper
 {
+    internal enum CaptureIntent
+    {
+        Save,
+        Translate
+    }
+
     internal sealed class CaptureSessionResult
     {
         public bool Cancelled;
         public bool Ok;
+        public CaptureIntent Intent = CaptureIntent.Save;
+        public Rectangle SelectionScreenRect;
         public string Mode; // standard | content_only | scroll
         public Bitmap FinalBitmap;
         public string Reason;
@@ -306,6 +316,7 @@ namespace SelectionHelper
 
         private readonly FrozenDesktopSnapshot _snap;
         private readonly bool _windowFocusEnabled;
+        private readonly bool _directTranslateMode;
         private readonly ThemePalette _palette;
         private readonly uint _obsidianPid;
         private readonly IntPtr _restoreFocusHwnd;
@@ -331,10 +342,11 @@ namespace SelectionHelper
         private bool _previewMouseDown;
         private Point _previewDownScreen;
 
-        // Screen-centered Confirm / Cancel / Main-Content / Long-Scroll bar (local overlay coordinates).
+        // Screen-centered Confirm / Cancel / Main-Content / Long-Scroll / Translate bar (local overlay coordinates).
         private readonly Panel _confirmBar;
         private readonly PillButton _contentOnlyBtn;
         private readonly PillButton _scrollBtn;
+        private readonly PillButton _translateBtn;
         private readonly PillButton _confirmBtn;
         private readonly PillButton _cancelBtn;
         private Font _barFont;
@@ -342,6 +354,13 @@ namespace SelectionHelper
         private Font _hudFont;
         private float _appliedBarDpi = -1f;
         private int _confirmBarRadius = 12;
+
+        // Pre-baked 32bppPArgb surfaces eliminate per-MouseMove software alpha blending and pixel-format conversion.
+        private Bitmap _crispPArgb;
+        private Bitmap _dimmedPArgb;
+        private Rectangle _lastPaintedBadgeRect = Rectangle.Empty;
+        private Rectangle _lastPaintedHintRect = Rectangle.Empty;
+        private Point _lastHoverScreenPt = new Point(int.MinValue, int.MinValue);
 
         // Live scrolling long-screenshot state
         private ScrollStitcher _stitcher;
@@ -353,6 +372,14 @@ namespace SelectionHelper
         private bool _scrollPaused;
         private bool _scrollCursorParked;
         private int _consecutiveNoMove;
+        private int _autoScrollDelta = 120; // Raw Windows wheel units (30..360, where 120 = 1 notch)
+        private int _lastSentDelta = 120;
+        private int _subNotchNoMoveStreak;
+        private int _autoBacktrackAttempts;
+        private int _autoBacktrackCycles;
+        private int _scrollSettleChecks;
+        private Bitmap _scrollSettleProbe;
+        private Bitmap _manualFallbackBaseline;
         private IntPtr _scrollTargetHwnd;
 
         private bool _completed;
@@ -366,10 +393,12 @@ namespace SelectionHelper
             uint obsidianPid,
             IntPtr restoreFocusHwnd,
             Func<IntPtr, Rectangle> obsidianContentResolver,
-            Func<IntPtr, Rectangle, List<Rectangle>> obsidianRegionsResolver)
+            Func<IntPtr, Rectangle, List<Rectangle>> obsidianRegionsResolver,
+            bool directTranslateMode = false)
         {
             _snap = snap;
             _windowFocusEnabled = windowFocusEnabled;
+            _directTranslateMode = directTranslateMode;
             _palette = palette ?? ThemePalette.ForTheme(theme);
             _obsidianPid = obsidianPid;
             _restoreFocusHwnd = restoreFocusHwnd;
@@ -380,9 +409,17 @@ namespace SelectionHelper
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.Manual;
             TopMost = true;
+            SetStyle(
+                ControlStyles.Opaque |
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.UserPaint |
+                ControlStyles.OptimizedDoubleBuffer,
+                true);
             DoubleBuffered = true;
             KeyPreview = true;
             Cursor = Cursors.Cross;
+
+            PrebakeOverlaySurfaces();
 
             Bounds = _snap.VirtualBounds;
             MaximumSize = Size.Empty;
@@ -424,6 +461,10 @@ namespace SelectionHelper
             _scrollBtn.Text = "⤓ 长图";
             _scrollBtn.Click += delegate { EnterScrollCaptureMode(); };
 
+            _translateBtn = new PillButton();
+            _translateBtn.Text = "🌐 翻译";
+            _translateBtn.Click += delegate { ConfirmTranslateCapture(); };
+
             _confirmBtn = new PillButton();
             _confirmBtn.Text = "✓ 确认";
             _confirmBtn.Click += delegate { ConfirmStandardCapture(); };
@@ -434,6 +475,7 @@ namespace SelectionHelper
 
             _confirmBar.Controls.Add(_contentOnlyBtn);
             _confirmBar.Controls.Add(_scrollBtn);
+            _confirmBar.Controls.Add(_translateBtn);
             _confirmBar.Controls.Add(_confirmBtn);
             _confirmBar.Controls.Add(_cancelBtn);
             Controls.Add(_confirmBar);
@@ -447,8 +489,154 @@ namespace SelectionHelper
             {
                 _hintTimer.Stop();
                 _hintText = "";
-                if (Visible) Invalidate();
+                if (Visible)
+                {
+                    if (!_lastPaintedHintRect.IsEmpty)
+                    {
+                        Rectangle r = Rectangle.Inflate(_lastPaintedHintRect, 16, 16);
+                        _lastPaintedHintRect = Rectangle.Empty;
+                        Invalidate(r);
+                    }
+                    else
+                    {
+                        Invalidate();
+                    }
+                }
             };
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            // OnPaint covers 100% of e.ClipRectangle opaquely from pre-baked surfaces.
+        }
+
+        private void PrebakeOverlaySurfaces()
+        {
+            if (_snap == null) return;
+            lock (_snap.BitmapLock)
+            {
+                Bitmap src = _snap.DesktopBitmap;
+                if (_snap.IsDisposed || src == null) return;
+                int w = src.Width;
+                int h = src.Height;
+                if (w <= 0 || h <= 0 || (long)w * (long)h > 36000000L) return;
+
+                Bitmap crisp = null;
+                Bitmap dimmed = null;
+                try
+                {
+                    crisp = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
+                    dimmed = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
+                    Rectangle rect = new Rectangle(0, 0, w, h);
+
+                    BitmapData bdSrc = null;
+                    BitmapData bdCrisp = null;
+                    BitmapData bdDim = null;
+                    try
+                    {
+                        bdSrc = src.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                        bdCrisp = crisp.LockBits(rect, ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
+                        bdDim = dimmed.LockBits(rect, ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
+
+                        int srcStride = bdSrc.Stride;
+                        int crispStride = bdCrisp.Stride;
+                        int dimStride = bdDim.Stride;
+                        int rowBytes = w * 4;
+                        byte[] crispRow = new byte[rowBytes];
+                        byte[] dimRow = new byte[rowBytes];
+
+                        // Matches Color.FromArgb(118, 0, 0, 0) over opaque desktop: factor = 255 - 118 = 137 (~0.537).
+                        for (int y = 0; y < h; y++)
+                        {
+                            Marshal.Copy(IntPtr.Add(bdSrc.Scan0, y * srcStride), crispRow, 0, rowBytes);
+                            for (int off = 0; off < rowBytes; off += 4)
+                            {
+                                byte b = crispRow[off];
+                                byte g = crispRow[off + 1];
+                                byte r = crispRow[off + 2];
+                                crispRow[off + 3] = 255;
+
+                                dimRow[off] = (byte)((b * 137) >> 8);
+                                dimRow[off + 1] = (byte)((g * 137) >> 8);
+                                dimRow[off + 2] = (byte)((r * 137) >> 8);
+                                dimRow[off + 3] = 255;
+                            }
+                            Marshal.Copy(crispRow, 0, IntPtr.Add(bdCrisp.Scan0, y * crispStride), rowBytes);
+                            Marshal.Copy(dimRow, 0, IntPtr.Add(bdDim.Scan0, y * dimStride), rowBytes);
+                        }
+                    }
+                    finally
+                    {
+                        if (bdSrc != null) { try { src.UnlockBits(bdSrc); } catch { } }
+                        if (bdCrisp != null) { try { crisp.UnlockBits(bdCrisp); } catch { } }
+                        if (bdDim != null) { try { dimmed.UnlockBits(bdDim); } catch { } }
+                    }
+
+                    _crispPArgb = crisp;
+                    _dimmedPArgb = dimmed;
+                    crisp = null;
+                    dimmed = null;
+                }
+                catch
+                {
+                    HelperUtils.SafeDispose(ref crisp);
+                    HelperUtils.SafeDispose(ref dimmed);
+                }
+            }
+        }
+
+        private void InvalidateSelectionTransition(Rectangle oldSelScreen, Rectangle newSelScreen)
+        {
+            if (!Visible || IsDisposed) return;
+
+            Rectangle oldLocal = ScreenToLocal(oldSelScreen);
+            Rectangle newLocal = ScreenToLocal(newSelScreen);
+            Rectangle oldOuter = Rectangle.Inflate(oldLocal, 14, 14);
+            Rectangle newOuter = Rectangle.Inflate(newLocal, 14, 14);
+
+            string unusedText;
+            Rectangle nextBadge = ComputeDimensionBadgeRect(newLocal, out unusedText);
+
+            using (Region dirty = new Region(oldOuter))
+            {
+                dirty.Union(newOuter);
+
+                // Exclude the unchanged interior intersection during smooth drag/resize so GDI skips painting it.
+                Rectangle oldInner = Rectangle.Inflate(oldLocal, -14, -14);
+                Rectangle newInner = Rectangle.Inflate(newLocal, -14, -14);
+                if (oldInner.Width > 48 && oldInner.Height > 48 && newInner.Width > 48 && newInner.Height > 48)
+                {
+                    Rectangle stableCore = Rectangle.Intersect(oldInner, newInner);
+                    if (stableCore.Width > 48 && stableCore.Height > 48)
+                    {
+                        dirty.Exclude(stableCore);
+                    }
+                }
+
+                if (!_lastPaintedBadgeRect.IsEmpty)
+                {
+                    dirty.Union(Rectangle.Inflate(_lastPaintedBadgeRect, 18, 18));
+                }
+                if (!nextBadge.IsEmpty)
+                {
+                    dirty.Union(Rectangle.Inflate(nextBadge, 18, 18));
+                }
+                if (!_lastPaintedHintRect.IsEmpty)
+                {
+                    dirty.Union(Rectangle.Inflate(_lastPaintedHintRect, 18, 18));
+                }
+                Rectangle nextHint = ComputeHintRect();
+                if (!nextHint.IsEmpty)
+                {
+                    dirty.Union(Rectangle.Inflate(nextHint, 18, 18));
+                }
+                if (_confirmBar != null && _confirmBar.Visible)
+                {
+                    dirty.Union(Rectangle.Inflate(_confirmBar.Bounds, 18, 18));
+                }
+
+                Invalidate(dirty, false);
+            }
         }
 
         public void HandleExternalKey(uint vkCode)
@@ -473,7 +661,14 @@ namespace SelectionHelper
                 }
                 else if (_phase == OverlayPhase.LockedAdjust)
                 {
-                    ConfirmStandardCapture();
+                    if (_directTranslateMode)
+                    {
+                        ConfirmTranslateCapture();
+                    }
+                    else
+                    {
+                        ConfirmStandardCapture();
+                    }
                 }
             }
         }
@@ -490,7 +685,8 @@ namespace SelectionHelper
                 _hudFont = new Font("Microsoft YaHei UI", Math.Max(11f, 12f * dpi), FontStyle.Bold, GraphicsUnit.Pixel);
                 _contentOnlyBtn.Font = _barFont;
                 _scrollBtn.Font = _barFont;
-                _confirmBtn.Font = _barBoldFont;
+                _translateBtn.Font = _directTranslateMode ? _barBoldFont : _barFont;
+                _confirmBtn.Font = _directTranslateMode ? _barFont : _barBoldFont;
                 _cancelBtn.Font = _barFont;
                 _appliedBarDpi = dpi;
                 HelperUtils.SafeDispose(oldBar);
@@ -501,12 +697,13 @@ namespace SelectionHelper
             int pad = Math.Max(6, (int)Math.Round(8 * dpi));
             int gap = Math.Max(6, (int)Math.Round(8 * dpi));
             int btnH = (int)Math.Round(34 * dpi);
-            int wContent = (int)Math.Round(84 * dpi);
-            int wScroll = (int)Math.Round(78 * dpi);
-            int wConfirm = (int)Math.Round(88 * dpi);
-            int wCancel = (int)Math.Round(78 * dpi);
+            int wContent = (int)Math.Round(80 * dpi);
+            int wScroll = (int)Math.Round(74 * dpi);
+            int wTranslate = (int)Math.Round(84 * dpi);
+            int wConfirm = (int)Math.Round(80 * dpi);
+            int wCancel = (int)Math.Round(74 * dpi);
 
-            int totalW = pad * 2 + wContent + wScroll + wConfirm + wCancel + gap * 3;
+            int totalW = pad * 2 + wContent + wScroll + wTranslate + wConfirm + wCancel + gap * 4;
             int totalH = btnH + pad * 2;
             _confirmBar.Size = new Size(totalW, totalH);
             _confirmBarRadius = Math.Max(10, (int)Math.Round(12 * dpi));
@@ -522,6 +719,8 @@ namespace SelectionHelper
             x += wContent + gap;
             _scrollBtn.Bounds = new Rectangle(x, pad, wScroll, btnH);
             x += wScroll + gap;
+            _translateBtn.Bounds = new Rectangle(x, pad, wTranslate, btnH);
+            x += wTranslate + gap;
             _confirmBtn.Bounds = new Rectangle(x, pad, wConfirm, btnH);
             x += wConfirm + gap;
             _cancelBtn.Bounds = new Rectangle(x, pad, wCancel, btnH);
@@ -579,7 +778,16 @@ namespace SelectionHelper
                 _contentOnlyBtn.StyleColors(_palette.HoverBg, _palette.Border, _palette.TextPrimary, false);
             }
             _scrollBtn.StyleColors(_palette.HoverBg, _palette.Border, _palette.TextPrimary, false);
-            _confirmBtn.StyleColors(_palette.AccentBg, _palette.AccentHoverBg, _palette.AccentText, true);
+            if (_directTranslateMode)
+            {
+                _translateBtn.StyleColors(_palette.AccentBg, _palette.AccentHoverBg, _palette.AccentText, true);
+                _confirmBtn.StyleColors(_palette.HoverBg, _palette.Border, _palette.TextPrimary, false);
+            }
+            else
+            {
+                _translateBtn.StyleColors(_palette.HoverBg, _palette.Border, _palette.TextPrimary, false);
+                _confirmBtn.StyleColors(_palette.AccentBg, _palette.AccentHoverBg, _palette.AccentText, true);
+            }
             _cancelBtn.StyleColors(_palette.HoverBg, _palette.Border, _palette.TextPrimary, false);
         }
 
@@ -600,7 +808,7 @@ namespace SelectionHelper
             SnapOverlayToVirtualBounds();
             if (_windowFocusEnabled && _focusedWindow != null)
             {
-                SubRegionScanner.EnsureDeepScanAsync(_focusedWindow, _obsidianPid, _obsidianRegionsResolver, OnWindowDeepScanReady);
+                SubRegionScanner.EnsureDeepScanAsync(_snap, _focusedWindow, _obsidianPid, _obsidianRegionsResolver, OnWindowDeepScanReady);
             }
         }
 
@@ -613,14 +821,6 @@ namespace SelectionHelper
                 {
                     if (_completed || IsDisposed || win == null) return;
                     SubRegionScanner.MergeRegionsIntoWindow(win, discovered);
-
-                    // Layer 3 CV divider/block fallback when the window body lacks inner sub-regions
-                    // (e.g. opaque WeChat/Qt/video players, or browsers whose UIA only exposed top chrome tabs).
-                    if (SubRegionScanner.NeedsInnerContentCvFallback(win) && _snap != null && _snap.DesktopBitmap != null)
-                    {
-                        List<Rectangle> cvRects = SubRegionScanner.SplitWindowByCvRegions(_snap, win);
-                        SubRegionScanner.MergeRegionsIntoWindow(win, cvRects);
-                    }
 
                     if (_phase == OverlayPhase.PreviewSelect && _windowFocusEnabled && !_previewMouseDown && _focusedWindow == win)
                     {
@@ -641,7 +841,7 @@ namespace SelectionHelper
 
             if (win != null)
             {
-                SubRegionScanner.EnsureDeepScanAsync(win, _obsidianPid, _obsidianRegionsResolver, OnWindowDeepScanReady);
+                SubRegionScanner.EnsureDeepScanAsync(_snap, win, _obsidianPid, _obsidianRegionsResolver, OnWindowDeepScanReady);
             }
 
             List<Rectangle> stack = SubRegionScanner.GetRegionStackAt(win, screenPt, _activeMonitorBounds);
@@ -689,8 +889,9 @@ namespace SelectionHelper
             Rectangle nextRect = stack[_hoverDepthIndex];
             if (!nextRect.Equals(_selectionRect) || stack.Count != prevCount)
             {
+                Rectangle oldSel = _selectionRect;
                 _selectionRect = nextRect;
-                Invalidate();
+                InvalidateSelectionTransition(oldSel, nextRect);
             }
         }
 
@@ -700,16 +901,18 @@ namespace SelectionHelper
             {
                 if (keyData == Keys.Tab)
                 {
+                    Rectangle oldSel = _selectionRect;
                     _hoverDepthIndex = (_hoverDepthIndex + 1) % _hoverRegionStack.Count;
                     _selectionRect = _hoverRegionStack[_hoverDepthIndex];
-                    Invalidate();
+                    InvalidateSelectionTransition(oldSel, _selectionRect);
                     return true;
                 }
                 if (keyData == (Keys.Shift | Keys.Tab))
                 {
+                    Rectangle oldSel = _selectionRect;
                     _hoverDepthIndex = (_hoverDepthIndex - 1 + _hoverRegionStack.Count) % _hoverRegionStack.Count;
                     _selectionRect = _hoverRegionStack[_hoverDepthIndex];
-                    Invalidate();
+                    InvalidateSelectionTransition(oldSel, _selectionRect);
                     return true;
                 }
             }
@@ -734,9 +937,10 @@ namespace SelectionHelper
 
             if (next != _hoverDepthIndex)
             {
+                Rectangle oldSel = _selectionRect;
                 _hoverDepthIndex = next;
                 _selectionRect = _hoverRegionStack[_hoverDepthIndex];
-                Invalidate();
+                InvalidateSelectionTransition(oldSel, _selectionRect);
             }
         }
 
@@ -765,7 +969,14 @@ namespace SelectionHelper
             if (e.KeyCode == Keys.Enter && _phase == OverlayPhase.LockedAdjust)
             {
                 e.Handled = true;
-                ConfirmStandardCapture();
+                if (_directTranslateMode)
+                {
+                    ConfirmTranslateCapture();
+                }
+                else
+                {
+                    ConfirmStandardCapture();
+                }
                 return;
             }
             if (_phase == OverlayPhase.LockedAdjust)
@@ -780,6 +991,8 @@ namespace SelectionHelper
 
         private void MoveSelectionBy(int dx, int dy)
         {
+            Rectangle oldSel = _selectionRect;
+            Rectangle oldBar = _confirmBar.Visible ? _confirmBar.Bounds : Rectangle.Empty;
             int nx = Math.Max(_snap.VirtualBounds.Left, Math.Min(_snap.VirtualBounds.Right - _selectionRect.Width, _selectionRect.X + dx));
             int ny = Math.Max(_snap.VirtualBounds.Top, Math.Min(_snap.VirtualBounds.Bottom - _selectionRect.Height, _selectionRect.Y + dy));
             _selectionRect = new Rectangle(nx, ny, _selectionRect.Width, _selectionRect.Height);
@@ -789,7 +1002,8 @@ namespace SelectionHelper
                 UpdateConfirmBarColors();
             }
             PositionConfirmBarAtSelectionBottomRight();
-            Invalidate();
+            InvalidateSelectionTransition(oldSel, _selectionRect);
+            if (!oldBar.IsEmpty) Invalidate(Rectangle.Inflate(oldBar, 18, 18), false);
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
@@ -821,7 +1035,17 @@ namespace SelectionHelper
                     _dragStartScreen = screenPt;
                     _dragStartRect = _selectionRect;
                     // Hide center confirm bar transiently during drag so center-screen pixels can be aligned cleanly.
+                    Rectangle oldBarShadow = Rectangle.Inflate(_confirmBar.Bounds, 18, 18);
+                    Rectangle oldHintShadow = !_lastPaintedHintRect.IsEmpty
+                        ? Rectangle.Inflate(_lastPaintedHintRect, 18, 18)
+                        : Rectangle.Empty;
                     _confirmBar.Visible = false;
+                    _lastPaintedHintRect = Rectangle.Empty;
+                    Invalidate(oldBarShadow, false);
+                    if (!oldHintShadow.IsEmpty)
+                    {
+                        Invalidate(oldHintShadow, false);
+                    }
                 }
             }
         }
@@ -840,11 +1064,12 @@ namespace SelectionHelper
                     int dy = Math.Abs(screenPt.Y - _previewDownScreen.Y);
                     if (dx >= 5 || dy >= 5)
                     {
+                        Rectangle oldSel = _selectionRect;
                         _dragHandle = DragHandle.DrawNew;
                         _focusedWindow = null;
                         _selectionRect = NormalizeRect(_previewDownScreen, screenPt);
                         UpdateActiveMonitor(screenPt);
-                        Invalidate();
+                        InvalidateSelectionTransition(oldSel, _selectionRect);
                         return;
                     }
                 }
@@ -852,7 +1077,12 @@ namespace SelectionHelper
                 {
                     if (_windowFocusEnabled)
                     {
-                        UpdatePreviewHoverTarget(screenPt, false);
+                        if (Math.Abs(screenPt.X - _lastHoverScreenPt.X) >= 2 ||
+                            Math.Abs(screenPt.Y - _lastHoverScreenPt.Y) >= 2)
+                        {
+                            _lastHoverScreenPt = screenPt;
+                            UpdatePreviewHoverTarget(screenPt, false);
+                        }
                     }
                     else
                     {
@@ -860,8 +1090,9 @@ namespace SelectionHelper
                         _focusedWindow = null;
                         if (!_activeMonitorBounds.Equals(_selectionRect))
                         {
+                            Rectangle oldSel = _selectionRect;
                             _selectionRect = _activeMonitorBounds;
-                            Invalidate();
+                            InvalidateSelectionTransition(oldSel, _selectionRect);
                         }
                     }
                 }
@@ -876,13 +1107,17 @@ namespace SelectionHelper
                     return;
                 }
 
+                Rectangle oldSel = _selectionRect;
                 ApplyHandleDrag(screenPt);
                 if (_contentOnlyEnabled)
                 {
                     _contentOnlyAdjusted = true;
                     UpdateConfirmBarColors();
                 }
-                Invalidate();
+                if (!oldSel.Equals(_selectionRect))
+                {
+                    InvalidateSelectionTransition(oldSel, _selectionRect);
+                }
             }
         }
 
@@ -895,6 +1130,7 @@ namespace SelectionHelper
             if (_phase == OverlayPhase.PreviewSelect)
             {
                 _previewMouseDown = false;
+                bool draggedRect = false;
                 if (_dragHandle == DragHandle.DrawNew)
                 {
                     _dragHandle = DragHandle.None;
@@ -902,7 +1138,13 @@ namespace SelectionHelper
                     if (drawn.Width >= 8 && drawn.Height >= 8)
                     {
                         _selectionRect = Rectangle.Intersect(drawn, _snap.VirtualBounds);
+                        draggedRect = _selectionRect.Width >= 16 && _selectionRect.Height >= 16;
                     }
+                }
+                if (_directTranslateMode && draggedRect)
+                {
+                    ConfirmTranslateCapture();
+                    return;
                 }
                 EnterLockedAdjustPhase();
                 return;
@@ -985,6 +1227,28 @@ namespace SelectionHelper
             CaptureSessionResult res = new CaptureSessionResult();
             res.Cancelled = false;
             res.Ok = cropped != null;
+            res.Intent = CaptureIntent.Save;
+            res.SelectionScreenRect = _selectionRect;
+            res.Mode = _contentOnlyEnabled ? "content_only" : "standard";
+            res.FinalBitmap = cropped;
+            res.Reason = cropped != null ? reason : "crop-failed";
+            CompleteSession(res);
+        }
+
+        private void ConfirmTranslateCapture()
+        {
+            if (_completed) return;
+            Bitmap cropped = _snap.CropPhysicalRect(_selectionRect);
+            string reason = "ok";
+            if (cropped != null && CaptureEngine.IsLikelyProtectedBlackFrame(cropped))
+            {
+                reason = "protected-drm-black-frame";
+            }
+            CaptureSessionResult res = new CaptureSessionResult();
+            res.Cancelled = false;
+            res.Ok = cropped != null;
+            res.Intent = CaptureIntent.Translate;
+            res.SelectionScreenRect = _selectionRect;
             res.Mode = _contentOnlyEnabled ? "content_only" : "standard";
             res.FinalBitmap = cropped;
             res.Reason = cropped != null ? reason : "crop-failed";
@@ -1049,6 +1313,14 @@ namespace SelectionHelper
             _scrollPaused = false;
             _scrollCursorParked = false;
             _consecutiveNoMove = 0;
+            _autoScrollDelta = _selectionRect.Height < 520 ? 60 : 120;
+            _lastSentDelta = _autoScrollDelta;
+            _subNotchNoMoveStreak = 0;
+            _autoBacktrackAttempts = 0;
+            _autoBacktrackCycles = 0;
+            _scrollSettleChecks = 0;
+            HelperUtils.SafeDispose(ref _scrollSettleProbe);
+            HelperUtils.SafeDispose(ref _manualFallbackBaseline);
 
             _stitcher = new ScrollStitcher();
             Color frameColor = _palette.HasCustomSkin ? _palette.AccentBg : Color.FromArgb(59, 130, 246);
@@ -1063,6 +1335,17 @@ namespace SelectionHelper
                 _scrollPaused = false;
                 _scrollCursorParked = false;
                 _consecutiveNoMove = 0;
+                _subNotchNoMoveStreak = 0;
+                _autoBacktrackAttempts = 0;
+                _autoBacktrackCycles = 0;
+                _scrollSettleChecks = 0;
+                HelperUtils.SafeDispose(ref _scrollSettleProbe);
+                HelperUtils.SafeDispose(ref _manualFallbackBaseline);
+                if (!_scrollManualMode)
+                {
+                    // Resume conservatively without jumping back up to a large multi-notch step.
+                    _autoScrollDelta = Math.Min(_autoScrollDelta, _selectionRect.Height < 520 ? 60 : 120);
+                }
                 UpdateScrollHud(_scrollManualMode ? "手动模式：请向下滚动，完成后点「完成长图」" : "已切回自动滚动采样…", false);
             };
             _scrollHud.FinishClicked += delegate { FinishScrollCapture(); };
@@ -1081,7 +1364,7 @@ namespace SelectionHelper
             }
 
             _scrollTimer = new System.Windows.Forms.Timer();
-            _scrollTimer.Interval = 180;
+            _scrollTimer.Interval = 220;
             _scrollTimer.Tick += OnScrollTimerTick;
             _scrollTimer.Start();
         }
@@ -1100,103 +1383,255 @@ namespace SelectionHelper
 
             if (_scrollManualMode)
             {
-                _scrollTimer.Interval = 110;
-                CaptureAndProcessScrollFrame(true);
+                _scrollTimer.Interval = 90;
+                using (Bitmap frame = NativeMethods.CaptureScreenRegion(_selectionRect))
+                {
+                    if (frame != null)
+                    {
+                        if (_manualFallbackBaseline != null)
+                        {
+                            // Do not spam manual mismatch hints before the user actually scrolls manually.
+                            if (ScrollStitcher.ComputeQuickFrameMad(_manualFallbackBaseline, frame) < 1.2)
+                            {
+                                return;
+                            }
+                            HelperUtils.SafeDispose(ref _manualFallbackBaseline);
+                        }
+                        ProcessScrollFrame(frame, true);
+                    }
+                }
                 return;
             }
 
-            // Auto-scroll mode: park cursor once on entry so we never fight users moving the mouse toward the HUD.
-            _scrollTimer.Interval = 190;
+            // Auto-scroll mode: park cursor at center of ROI (away from right scrollbar/outline),
+            // send calibrated wheel deltas (supporting sub-notch precision), and confirm smooth-scroll settle.
             if (!_scrollAwaitSettle)
             {
                 if (!_scrollCursorParked)
                 {
-                    int safeX = _selectionRect.Right - HelperUtils.Clamp(_selectionRect.Width / 8, 20, 48);
+                    int safeX = _selectionRect.Left + _selectionRect.Width / 2;
                     int safeY = _selectionRect.Top + _selectionRect.Height / 2;
                     NativeMethods.SetCursorPos(safeX, safeY);
                     _scrollCursorParked = true;
                 }
-                int notches = HelperUtils.Clamp(_selectionRect.Height / 210, 2, 6);
-                NativeMethods.SendMouseWheel(-NativeMethods.WHEEL_DELTA * notches);
+                _lastSentDelta = HelperUtils.Clamp(_autoScrollDelta, 30, 360);
+                NativeMethods.SendMouseWheel(-_lastSentDelta);
                 _scrollAwaitSettle = true;
+                _scrollSettleChecks = 0;
+                HelperUtils.SafeDispose(ref _scrollSettleProbe);
+                _scrollTimer.Interval = 260;
                 return;
             }
 
+            Bitmap sampled = NativeMethods.CaptureScreenRegion(_selectionRect);
+            if (sampled == null) return;
+
+            // Confirm smooth-scroll animation has completely stopped (max 5 extra checks = ~810ms).
+            if (_scrollSettleProbe == null)
+            {
+                _scrollSettleProbe = sampled;
+                _scrollSettleChecks = 1;
+                _scrollTimer.Interval = 110;
+                return;
+            }
+
+            double settleDelta = ScrollStitcher.ComputeQuickFrameMad(_scrollSettleProbe, sampled);
+            if (settleDelta >= 1.0 && _scrollSettleChecks < 5)
+            {
+                HelperUtils.SafeDispose(ref _scrollSettleProbe);
+                _scrollSettleProbe = sampled;
+                _scrollSettleChecks++;
+                _scrollTimer.Interval = 110;
+                return;
+            }
+
+            HelperUtils.SafeDispose(ref _scrollSettleProbe);
             _scrollAwaitSettle = false;
-            CaptureAndProcessScrollFrame(false);
+            _scrollSettleChecks = 0;
+            try
+            {
+                ProcessScrollFrame(sampled, false);
+            }
+            finally
+            {
+                HelperUtils.SafeDispose(sampled);
+            }
         }
 
-        private void CaptureAndProcessScrollFrame(bool isManual)
+        private void SwitchToManualWithBaseline(Bitmap currentFrame, ScrollStepReport rep, string status)
         {
-            using (Bitmap frame = NativeMethods.CaptureScreenRegion(_selectionRect))
+            _scrollManualMode = true;
+            _consecutiveNoMove = 0;
+            _subNotchNoMoveStreak = 0;
+            _autoBacktrackAttempts = 0;
+            _autoBacktrackCycles = 0;
+            HelperUtils.SafeDispose(ref _manualFallbackBaseline);
+            if (currentFrame != null)
             {
-                if (frame == null) return;
-                ScrollStepReport rep = _stitcher.PushFrame(frame);
+                try { _manualFallbackBaseline = new Bitmap(currentFrame); } catch { }
+            }
+            UpdateScrollHud(rep, status, true, null);
+        }
 
-                if (rep.Outcome == ScrollFrameOutcome.Accepted)
-                {
-                    _consecutiveNoMove = 0;
-                    string status;
-                    if (isManual)
-                    {
-                        status = "手动滚动已拼接（继续滚动或点完成）";
-                    }
-                    else if (rep.HasStaticSidebar)
-                    {
-                        status = "检测到固定侧栏，先开「仅正文」更佳";
-                    }
-                    else
-                    {
-                        status = "自动滚动拼接中…";
-                    }
-                    Bitmap thumb = _stitcher.RenderPreviewThumbnail(180, 175);
-                    UpdateScrollHud(rep, status, rep.HasStaticSidebar, thumb);
-                    return;
-                }
+        private void ProcessScrollFrame(Bitmap frame, bool isManual)
+        {
+            ScrollStepReport rep = _stitcher.PushFrame(frame);
 
-                if (rep.Outcome == ScrollFrameOutcome.LimitReached)
-                {
-                    _scrollPaused = true;
-                    UpdateScrollHud(rep, "已达最大高度上限，请点「完成长图」保存当前结果", true, null);
-                    return;
-                }
+            if (rep.Outcome == ScrollFrameOutcome.Accepted)
+            {
+                _consecutiveNoMove = 0;
+                _subNotchNoMoveStreak = 0;
+                bool recoveredFromBacktrack = _autoBacktrackAttempts > 0 || _autoBacktrackCycles > 0;
+                _autoBacktrackAttempts = 0;
+                _autoBacktrackCycles = 0;
 
-                if (rep.Outcome == ScrollFrameOutcome.NoOverlap)
-                {
-                    if (isManual)
-                    {
-                        UpdateScrollHud(rep, "滚动过快未匹配重叠，请稍微回滚一点对齐", true, null);
-                    }
-                    else
-                    {
-                        _consecutiveNoMove++;
-                        if (_consecutiveNoMove >= 3)
-                        {
-                            _scrollManualMode = true;
-                            _consecutiveNoMove = 0;
-                            UpdateScrollHud(rep, "自动滚动步幅异常，已切手动模式：请缓慢向下滚动", true, null);
-                        }
-                    }
-                    return;
-                }
-
-                // NoMovement: allow 3 consecutive pulses (~1.1s) before declaring blocked or bottom so smooth-scrolling finishes.
                 if (!isManual)
                 {
-                    _consecutiveNoMove++;
-                    if (_stitcher.AcceptedFrames <= 1 && _consecutiveNoMove >= 3)
+                    // Exact proportional velocity calibration: target ~32% of active viewport height per wheel pulse
+                    // so every step retains a safe ~55%-78% overlap band across all DPI and smooth-scroll settings.
+                    int activeH = Math.Max(1, _stitcher.ActiveBandHeight);
+                    double stepRatio = (double)rep.DeltaY / activeH;
+                    if (stepRatio > 0.44)
                     {
-                        // Auto wheel blocked (e.g. elevated UIPI window or custom scroll surface): fall back smoothly to manual scroll!
-                        _scrollManualMode = true;
-                        _consecutiveNoMove = 0;
-                        UpdateScrollHud(rep, "自动滚轮无响应，已切手动模式：请手动向下滚动", true, null);
+                        int scaledDown = (int)Math.Round(_lastSentDelta * (0.30 / stepRatio));
+                        _autoScrollDelta = HelperUtils.Clamp(Math.Min(_autoScrollDelta - 15, scaledDown), 30, 360);
                     }
-                    else if (_stitcher.AcceptedFrames > 1 && _consecutiveNoMove >= 3)
+                    else if (!recoveredFromBacktrack && stepRatio < 0.20)
                     {
-                        _scrollPaused = true;
-                        UpdateScrollHud(rep, "已到达页面底部，正在生成长图…", false, null);
-                        FinishScrollCapture();
+                        double mult = Math.Min(1.65, 0.32 / Math.Max(0.05, stepRatio));
+                        int scaledUp = (int)Math.Round(_lastSentDelta * mult);
+                        _autoScrollDelta = HelperUtils.Clamp(Math.Max(_autoScrollDelta + 15, scaledUp), 30, 360);
                     }
+                    _scrollTimer.Interval = 130;
+                }
+
+                string status;
+                if (isManual)
+                {
+                    status = "手动滚动已拼接（继续滚动或点完成）";
+                }
+                else if (rep.HasStaticSidebar)
+                {
+                    status = "检测到固定侧栏，先开「仅正文」更佳";
+                }
+                else
+                {
+                    status = "自动滚动拼接中…";
+                }
+                Bitmap thumb = _stitcher.RenderPreviewThumbnail(180, 175);
+                UpdateScrollHud(rep, status, rep.HasStaticSidebar, thumb);
+                return;
+            }
+
+            if (rep.Outcome == ScrollFrameOutcome.LimitReached)
+            {
+                _scrollPaused = true;
+                UpdateScrollHud(rep, "已达最大高度上限，请点「完成长图」保存当前结果", true, null);
+                return;
+            }
+
+            if (rep.Outcome == ScrollFrameOutcome.ScrolledBackward)
+            {
+                if (!string.IsNullOrEmpty(rep.DebugSummary))
+                {
+                    try { Console.Error.WriteLine("[scroll-diag] backward manual=" + isManual + " delta=" + _lastSentDelta + " " + rep.DebugSummary); } catch { }
+                }
+                if (isManual)
+                {
+                    UpdateScrollHud(rep, "当前在已拼接区域上方，请继续向下滚动", false, null);
+                    return;
+                }
+
+                // Auto-backtrack overshot above _lastFrame: halve step size and step forward cleanly.
+                _autoBacktrackAttempts = 0;
+                _autoBacktrackCycles++;
+                if (_autoBacktrackCycles >= 3)
+                {
+                    SwitchToManualWithBaseline(frame, rep, "自动步幅无法收敛，已切手动模式：请缓慢向下滚动");
+                    return;
+                }
+                _autoScrollDelta = HelperUtils.Clamp(_autoScrollDelta / 2, 30, 120);
+                _consecutiveNoMove = 0;
+                _scrollTimer.Interval = 150;
+                UpdateScrollHud(rep, "回滚已越过衔接点，正以更小步幅向下对齐…", false, null);
+                return;
+            }
+
+            if (rep.Outcome == ScrollFrameOutcome.NoOverlap)
+            {
+                if (!string.IsNullOrEmpty(rep.DebugSummary))
+                {
+                    try { Console.Error.WriteLine("[scroll-diag] no-overlap manual=" + isManual + " delta=" + _lastSentDelta + " " + rep.DebugSummary); } catch { }
+                }
+                if (isManual)
+                {
+                    UpdateScrollHud(rep, "滚动过快未匹配重叠，请稍微回滚一点对齐", true, null);
+                    return;
+                }
+
+                // Auto mode overshot: shrink delta proportionally and backtrack with gentle fractional upward pulses.
+                _autoScrollDelta = HelperUtils.Clamp(_autoScrollDelta / 2, 30, 240);
+                _autoBacktrackAttempts++;
+                if (_autoBacktrackAttempts <= 4)
+                {
+                    int backDelta = _autoBacktrackAttempts == 1
+                        ? HelperUtils.Clamp(_lastSentDelta / 2, 30, 180)
+                        : HelperUtils.Clamp(_lastSentDelta / 3, 30, 90);
+                    NativeMethods.SendMouseWheel(backDelta);
+                    _scrollAwaitSettle = true;
+                    _scrollSettleChecks = 0;
+                    HelperUtils.SafeDispose(ref _scrollSettleProbe);
+                    _scrollTimer.Interval = 260;
+                    UpdateScrollHud(rep, "步幅偏大，正在自动微调回滚 (" + _autoBacktrackAttempts + "/4)…", false, null);
+                }
+                else
+                {
+                    SwitchToManualWithBaseline(frame, rep, "自动对齐未恢复，已切手动模式：请缓慢向上微调对齐");
+                }
+                return;
+            }
+
+            // NoMovement: handle legacy Win32 sub-notch quantization before declaring blocked or bottom.
+            if (!isManual)
+            {
+                if (_autoBacktrackAttempts > 0)
+                {
+                    _autoBacktrackAttempts = 0;
+                    _autoBacktrackCycles++;
+                    if (_autoBacktrackCycles >= 3)
+                    {
+                        SwitchToManualWithBaseline(frame, rep, "自动步幅无法收敛，已切手动模式：请拖滚动条缓慢下拉");
+                        return;
+                    }
+                    _autoScrollDelta = HelperUtils.Clamp(_autoScrollDelta / 2, 30, 120);
+                    _consecutiveNoMove = 0;
+                    _scrollTimer.Interval = 150;
+                    UpdateScrollHud(rep, "已自动回退对齐，正以小步幅继续滚动…", false, null);
+                    return;
+                }
+
+                // If an app ignores sub-notch wheel deltas (<120), escalate once to a full 120 detent before giving up.
+                if (_lastSentDelta < NativeMethods.WHEEL_DELTA && _subNotchNoMoveStreak < 2)
+                {
+                    _subNotchNoMoveStreak++;
+                    if (_subNotchNoMoveStreak >= 2)
+                    {
+                        _autoScrollDelta = NativeMethods.WHEEL_DELTA;
+                    }
+                    _scrollTimer.Interval = 140;
+                    return;
+                }
+
+                _consecutiveNoMove++;
+                if (_stitcher.AcceptedFrames <= 1 && _consecutiveNoMove >= 3)
+                {
+                    SwitchToManualWithBaseline(frame, rep, "自动滚轮无响应，已切手动模式：请手动向下滚动");
+                }
+                else if (_stitcher.AcceptedFrames > 1 && _consecutiveNoMove >= 3)
+                {
+                    _scrollPaused = true;
+                    UpdateScrollHud(rep, "已到达页面底部，正在生成长图…", false, null);
+                    FinishScrollCapture();
                 }
             }
         }
@@ -1209,6 +1644,8 @@ namespace SelectionHelper
             CaptureSessionResult res = new CaptureSessionResult();
             res.Cancelled = false;
             res.Ok = stitched != null;
+            res.Intent = CaptureIntent.Save;
+            res.SelectionScreenRect = _selectionRect;
             res.Mode = "scroll";
             res.FinalBitmap = stitched;
             res.Reason = stitched != null ? "ok" : "stitch-empty";
@@ -1246,6 +1683,8 @@ namespace SelectionHelper
                 try { _scrollHud.Close(); } catch { }
                 HelperUtils.SafeDispose(ref _scrollHud);
             }
+            HelperUtils.SafeDispose(ref _scrollSettleProbe);
+            HelperUtils.SafeDispose(ref _manualFallbackBaseline);
             HelperUtils.SafeDispose(ref _stitcher);
         }
 
@@ -1278,43 +1717,168 @@ namespace SelectionHelper
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-
-            // 1. Frozen full virtual desktop image.
-            if (_snap != null && _snap.DesktopBitmap != null)
-            {
-                g.DrawImageUnscaled(_snap.DesktopBitmap, 0, 0);
-            }
+            Rectangle clip = Rectangle.Intersect(e.ClipRectangle, ClientRectangle);
+            if (clip.Width <= 0 || clip.Height <= 0) return;
 
             Rectangle selLocal = ScreenToLocal(_selectionRect);
 
-            // 2. Dim outside selection using 4 non-overlapping strips so interior remains 100% crisp.
-            using (SolidBrush dim = new SolidBrush(Color.FromArgb(118, 0, 0, 0)))
+            // 1-2. Zero-alpha-blend clipped blit from pre-baked 32bppPArgb surfaces.
+            g.CompositingMode = CompositingMode.SourceCopy;
+            g.CompositingQuality = CompositingQuality.HighSpeed;
+            g.InterpolationMode = InterpolationMode.NearestNeighbor;
+            g.SmoothingMode = SmoothingMode.None;
+            g.PixelOffsetMode = PixelOffsetMode.None;
+
+            if (_dimmedPArgb != null && _crispPArgb != null)
             {
-                if (selLocal.Top > 0) g.FillRectangle(dim, 0, 0, Width, selLocal.Top);
-                if (selLocal.Bottom < Height) g.FillRectangle(dim, 0, selLocal.Bottom, Width, Height - selLocal.Bottom);
-                if (selLocal.Left > 0) g.FillRectangle(dim, 0, selLocal.Top, selLocal.Left, selLocal.Height);
-                if (selLocal.Right < Width) g.FillRectangle(dim, selLocal.Right, selLocal.Top, Width - selLocal.Right, selLocal.Height);
+                g.DrawImage(_dimmedPArgb, clip, clip, GraphicsUnit.Pixel);
+                Rectangle crispClip = Rectangle.Intersect(clip, selLocal);
+                if (crispClip.Width > 0 && crispClip.Height > 0)
+                {
+                    g.DrawImage(_crispPArgb, crispClip, crispClip, GraphicsUnit.Pixel);
+                }
+            }
+            else if (_snap != null)
+            {
+                lock (_snap.BitmapLock)
+                {
+                    if (!_snap.IsDisposed && _snap.DesktopBitmap != null)
+                    {
+                        g.DrawImage(_snap.DesktopBitmap, clip, clip, GraphicsUnit.Pixel);
+                    }
+                }
+                g.CompositingMode = CompositingMode.SourceOver;
+                using (SolidBrush dim = new SolidBrush(Color.FromArgb(118, 0, 0, 0)))
+                {
+                    if (selLocal.Top > 0)
+                    {
+                        Rectangle r = Rectangle.Intersect(clip, new Rectangle(0, 0, Width, selLocal.Top));
+                        if (!r.IsEmpty) g.FillRectangle(dim, r);
+                    }
+                    if (selLocal.Bottom < Height)
+                    {
+                        Rectangle r = Rectangle.Intersect(clip, new Rectangle(0, selLocal.Bottom, Width, Height - selLocal.Bottom));
+                        if (!r.IsEmpty) g.FillRectangle(dim, r);
+                    }
+                    if (selLocal.Left > 0)
+                    {
+                        Rectangle r = Rectangle.Intersect(clip, new Rectangle(0, selLocal.Top, selLocal.Left, selLocal.Height));
+                        if (!r.IsEmpty) g.FillRectangle(dim, r);
+                    }
+                    if (selLocal.Right < Width)
+                    {
+                        Rectangle r = Rectangle.Intersect(clip, new Rectangle(selLocal.Right, selLocal.Top, Width - selLocal.Right, selLocal.Height));
+                        if (!r.IsEmpty) g.FillRectangle(dim, r);
+                    }
+                }
             }
 
-            // 3. Selection border.
-            using (Pen borderPen = new Pen(ResolveSelectionBorderColor(), 2f))
+            g.CompositingMode = CompositingMode.SourceOver;
+
+            // 3. Crisp 2px axis-aligned selection border (no anti-alias overhead needed for straight lines).
+            if (clip.IntersectsWith(Rectangle.Inflate(selLocal, 4, 4)))
             {
-                g.DrawRectangle(borderPen, selLocal.X, selLocal.Y, Math.Max(1, selLocal.Width - 1), Math.Max(1, selLocal.Height - 1));
+                using (Pen borderPen = new Pen(ResolveSelectionBorderColor(), 2f))
+                {
+                    g.DrawRectangle(borderPen, selLocal.X, selLocal.Y, Math.Max(1, selLocal.Width - 1), Math.Max(1, selLocal.Height - 1));
+                }
             }
 
             // 4. Resize handles in LockedAdjust mode.
-            if (_phase == OverlayPhase.LockedAdjust)
+            if (_phase == OverlayPhase.LockedAdjust && clip.IntersectsWith(Rectangle.Inflate(selLocal, 10, 10)))
             {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
                 Color handleStroke = _palette.HasCustomSkin ? _palette.AccentBg : Color.FromArgb(37, 99, 235);
                 DrawHandles(g, selLocal, handleStroke);
             }
 
             // 5. Rounded elevated dimension badge above top-left of selection.
+            string sizeBadge;
+            Rectangle badgeRect = ComputeDimensionBadgeRect(selLocal, out sizeBadge);
+            _lastPaintedBadgeRect = badgeRect;
+            if (clip.IntersectsWith(Rectangle.Inflate(badgeRect, 18, 18)))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                DrawHudCapsule(
+                    g,
+                    badgeRect,
+                    sizeBadge,
+                    Color.FromArgb(236, 34, 40, 54),
+                    Color.FromArgb(236, 20, 24, 34),
+                    Color.FromArgb(95, 148, 163, 184));
+            }
+
+            // 6. Soft multi-layer elevation drop shadow beneath the rounded bottom-right confirm capsule.
+            if (_confirmBar.Visible && clip.IntersectsWith(Rectangle.Inflate(_confirmBar.Bounds, 18, 18)))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                OverlayVisuals.PaintSoftCapsuleShadow(g, _confirmBar.Bounds, _confirmBarRadius);
+            }
+
+            // 7. Optional non-blocking rounded hint pill anchored cleanly near the bottom-right confirm bar.
+            Rectangle hintRect = ComputeHintRect();
+            _lastPaintedHintRect = hintRect;
+            if (!hintRect.IsEmpty && clip.IntersectsWith(Rectangle.Inflate(hintRect, 18, 18)))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                DrawHudCapsule(
+                    g,
+                    hintRect,
+                    _hintText,
+                    Color.FromArgb(240, 38, 49, 68),
+                    Color.FromArgb(240, 24, 32, 48),
+                    Color.FromArgb(140, 96, 165, 250));
+            }
+        }
+
+        private Rectangle GetActiveMonitorLocalBounds()
+        {
+            if (_activeMonitorBounds.Width > 0 && _activeMonitorBounds.Height > 0)
+            {
+                Rectangle localMon = Rectangle.Intersect(ScreenToLocal(_activeMonitorBounds), ClientRectangle);
+                if (localMon.Width > 60 && localMon.Height > 60)
+                {
+                    return localMon;
+                }
+            }
+            return ClientRectangle;
+        }
+
+        private Rectangle ComputeHintRect()
+        {
+            if (string.IsNullOrEmpty(_hintText) || _confirmBar == null || !_confirmBar.Visible || _hudFont == null)
+            {
+                return Rectangle.Empty;
+            }
+            Rectangle mon = GetActiveMonitorLocalBounds();
+            Size hintSz = TextRenderer.MeasureText(_hintText, _hudFont);
+            int hintW = hintSz.Width + 22;
+            int hintH = hintSz.Height + 10;
+            int minX = mon.Left + 8;
+            int maxX = Math.Max(minX, mon.Right - hintW - 8);
+            int hx = HelperUtils.Clamp(_confirmBar.Right - hintW, minX, maxX);
+            int hy = _confirmBar.Top - hintH - 10;
+            if (hy < mon.Top + 8)
+            {
+                hy = Math.Min(Math.Max(mon.Top + 8, mon.Bottom - hintH - 8), _confirmBar.Bottom + 10);
+            }
+            return new Rectangle(hx, hy, hintW, hintH);
+        }
+
+        private Rectangle ComputeDimensionBadgeRect(Rectangle selLocal, out string sizeBadge)
+        {
             string phaseHint;
             if (_phase == OverlayPhase.LockedAdjust)
             {
-                phaseHint = "  (已锁定 · 可拖边框调整 · Enter确认 · Esc取消)";
+                phaseHint = _directTranslateMode
+                    ? "  (截图翻译 · 可拖边框调整 · Enter翻译 · Esc取消)"
+                    : "  (已锁定 · 可拖边框调整 · Enter确认 · Esc取消)";
+            }
+            else if (_directTranslateMode)
+            {
+                phaseHint = _windowFocusEnabled && _hoverRegionStack.Count > 1
+                    ? "  (区域 " + (_hoverDepthIndex + 1) + "/" + _hoverRegionStack.Count + " · 拖框直接翻译 · 单击锁定 · Esc取消)"
+                    : "  (拖框直接翻译 · 单击锁定窗口 · Esc取消)";
             }
             else if (_windowFocusEnabled)
             {
@@ -1331,44 +1895,20 @@ namespace SelectionHelper
             {
                 phaseHint = "  (单击锁定全屏 · 拖框自选 · Esc取消)";
             }
-            string sizeBadge = _selectionRect.Width + " × " + _selectionRect.Height + " px" + phaseHint;
+            sizeBadge = _selectionRect.Width + " × " + _selectionRect.Height + " px" + phaseHint;
             Size badgeSz = TextRenderer.MeasureText(sizeBadge, _hudFont);
             int badgeW = badgeSz.Width + 18;
             int badgeH = badgeSz.Height + 10;
-            int bx = HelperUtils.Clamp(selLocal.Left, 8, Width - badgeW - 8);
+            Rectangle mon = GetActiveMonitorLocalBounds();
+            int minX = mon.Left + 8;
+            int maxX = Math.Max(minX, mon.Right - badgeW - 8);
+            int bx = HelperUtils.Clamp(selLocal.Left, minX, maxX);
             int by = selLocal.Top - badgeH - 10;
-            if (by < 8) by = Math.Min(Height - badgeH - 8, selLocal.Top + 10);
-            DrawHudCapsule(
-                g,
-                new Rectangle(bx, by, badgeW, badgeH),
-                sizeBadge,
-                Color.FromArgb(236, 34, 40, 54),
-                Color.FromArgb(236, 20, 24, 34),
-                Color.FromArgb(95, 148, 163, 184));
-
-            // 6. Soft multi-layer elevation drop shadow beneath the rounded bottom-right confirm capsule.
-            if (_confirmBar.Visible)
+            if (by < mon.Top + 8)
             {
-                OverlayVisuals.PaintSoftCapsuleShadow(g, _confirmBar.Bounds, _confirmBarRadius);
+                by = Math.Min(Math.Max(mon.Top + 8, mon.Bottom - badgeH - 8), selLocal.Top + 10);
             }
-
-            // 7. Optional non-blocking rounded hint pill anchored cleanly near the bottom-right confirm bar.
-            if (!string.IsNullOrEmpty(_hintText) && _confirmBar.Visible)
-            {
-                Size hintSz = TextRenderer.MeasureText(_hintText, _hudFont);
-                int hintW = hintSz.Width + 22;
-                int hintH = hintSz.Height + 10;
-                int hx = HelperUtils.Clamp(_confirmBar.Right - hintW, 8, Width - hintW - 8);
-                int hy = _confirmBar.Top - hintH - 10;
-                if (hy < 8) hy = Math.Min(Height - hintH - 8, _confirmBar.Bottom + 10);
-                DrawHudCapsule(
-                    g,
-                    new Rectangle(hx, hy, hintW, hintH),
-                    _hintText,
-                    Color.FromArgb(240, 38, 49, 68),
-                    Color.FromArgb(240, 24, 32, 48),
-                    Color.FromArgb(140, 96, 165, 250));
-            }
+            return new Rectangle(bx, by, badgeW, badgeH);
         }
 
         private Color ResolveSelectionBorderColor()
@@ -1540,6 +2080,8 @@ namespace SelectionHelper
                     HelperUtils.SafeDispose(barRgn);
                 }
                 HelperUtils.SafeDispose(_hintTimer);
+                HelperUtils.SafeDispose(ref _crispPArgb);
+                HelperUtils.SafeDispose(ref _dimmedPArgb);
                 HelperUtils.SafeDispose(ref _barFont);
                 HelperUtils.SafeDispose(ref _barBoldFont);
                 HelperUtils.SafeDispose(ref _hudFont);

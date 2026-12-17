@@ -3,7 +3,9 @@ import { describe, it } from "node:test";
 import {
 	DEFAULT_SCREENSHOT_HOTKEY,
 	normalizeHotkeyString,
+	normalizeOptionalHotkeyString,
 	parseHotkeySpec,
+	parseOptionalHotkeySpec,
 	parseXdgUserDirs,
 	resolveDefaultPicturesDir,
 	resolveEffectiveScreenshotDir,
@@ -244,5 +246,59 @@ describe("parseHotkeySpec and normalizeHotkeyString", () => {
 		assert.equal(normalizeHotkeyString("Shift+A", "F9"), "F9");
 		assert.equal(normalizeHotkeyString(null), DEFAULT_SCREENSHOT_HOTKEY);
 		assert.equal(normalizeHotkeyString(123, "Ctrl+Alt+S"), "Ctrl+Alt+S");
+	});
+});
+
+describe("parseOptionalHotkeySpec and normalizeOptionalHotkeyString", () => {
+	it("treats empty or whitespace as valid disabled spec with vk=0 (never falling back to Ctrl+Shift+A)", () => {
+		for (const raw of ["", "   ", "\t\n"]) {
+			assert.deepEqual(parseOptionalHotkeySpec(raw), {
+				valid: true,
+				normalized: "",
+				ctrl: false,
+				alt: false,
+				shift: false,
+				win: false,
+				key: "",
+				vk: 0,
+			});
+		}
+	});
+
+	it("delegates non-empty strings to parseHotkeySpec for validation and normalization", () => {
+		const valid = parseOptionalHotkeySpec(" alt + ctrl + q ");
+		assert.deepEqual(valid, {
+			valid: true,
+			normalized: "Ctrl+Alt+Q",
+			ctrl: true,
+			alt: true,
+			shift: false,
+			win: false,
+			key: "Q",
+			vk: 0x51,
+		});
+
+		const invalid = parseOptionalHotkeySpec("Shift+A");
+		assert.equal(invalid.valid, false);
+		assert.equal(invalid.vk, 0);
+		assert.ok((invalid.error ?? "").length > 0);
+	});
+
+	it("normalizeOptionalHotkeyString clears empty, invalid, or colliding hotkeys and normalizes valid ones", () => {
+		assert.equal(normalizeOptionalHotkeyString(""), "");
+		assert.equal(normalizeOptionalHotkeyString("   "), "");
+		assert.equal(normalizeOptionalHotkeyString(null, "Ctrl+Shift+A"), "");
+		assert.equal(normalizeOptionalHotkeyString(42, "Ctrl+Shift+A"), "");
+		assert.equal(normalizeOptionalHotkeyString("A", "Ctrl+Shift+A"), "");
+		assert.equal(normalizeOptionalHotkeyString("Shift+Q", "Ctrl+Shift+A"), "");
+
+		// Valid non-colliding hotkeys
+		assert.equal(normalizeOptionalHotkeyString("ctrl+alt+q", "Ctrl+Shift+A"), "Ctrl+Alt+Q");
+		assert.equal(normalizeOptionalHotkeyString("f10", "Ctrl+Shift+A"), "F10");
+
+		// Collisions rejected case-insensitively and across modifier orderings
+		assert.equal(normalizeOptionalHotkeyString("Ctrl+Shift+A", "Ctrl+Shift+A"), "");
+		assert.equal(normalizeOptionalHotkeyString("ctrl+shift+a", "Ctrl+Shift+A"), "");
+		assert.equal(normalizeOptionalHotkeyString("shift + ctrl + a", "ctrl+shift+a"), "");
 	});
 });

@@ -52,6 +52,7 @@ namespace SelectionHelper
         public const uint SWP_NOSIZE = 0x0001;
         public const uint SWP_NOACTIVATE = 0x0010;
         public const uint SWP_SHOWWINDOW = 0x0040;
+        public const int SW_RESTORE = 9;
         public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
 
         public const int SM_CXDOUBLECLK = 36;
@@ -103,12 +104,20 @@ namespace SelectionHelper
         public const uint WM_SETREDRAW = 0x000B;
         public const uint EM_GETSCROLLPOS = 0x04DD;
         public const uint EM_SETSCROLLPOS = 0x04DE;
+        public const uint RDW_INVALIDATE = 0x0001;
+        public const uint RDW_ERASE = 0x0004;
+        public const uint RDW_ALLCHILDREN = 0x0080;
+        public const uint RDW_FRAME = 0x0400;
 
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         public static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         public static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, ref POINT lParam);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool RedrawWindow(IntPtr hWnd, IntPtr lprcUpdate, IntPtr hrgnUpdate, uint flags);
 
         [StructLayout(LayoutKind.Sequential)]
         public struct MARGINS
@@ -457,6 +466,10 @@ namespace SelectionHelper
 
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
 
         [DllImport("user32.dll")]
@@ -679,10 +692,11 @@ namespace SelectionHelper
                 Bitmap raw = Image.FromHbitmap(hBmp);
                 try
                 {
-                    // Copy to 32bppArgb so LockBits and PNG encoding are uniform and detached from GDI handle quirks.
+                    // Copy to 32bppArgb using SourceCopy (skipping alpha-blend) so LockBits/PNG encoding stay uniform and fast.
                     Bitmap clone = new Bitmap(physicalRect.Width, physicalRect.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
                     using (Graphics g = Graphics.FromImage(clone))
                     {
+                        g.CompositingMode = System.Drawing.Drawing2D.CompositingMode.SourceCopy;
                         g.DrawImageUnscaled(raw, 0, 0);
                     }
                     return clone;

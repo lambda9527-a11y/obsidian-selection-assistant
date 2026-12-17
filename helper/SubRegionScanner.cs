@@ -98,11 +98,13 @@ namespace SelectionHelper
         }
 
         /// <summary>
-        /// Triggers an asynchronous, deduplicated deep scan (Layer 0 Obsidian DOM + Layer 2 UIA tree)
-        /// for a hovered window without blocking the UI thread or touching DesktopBitmap off-thread.
+        /// Triggers an asynchronous, deduplicated deep scan (Layer 0 Obsidian DOM + Layer 1 Win32 children
+        /// + Layer 2 UIA tree + Layer 3 thread-safe pixel-CV divider fallback) for a hovered window
+        /// completely off the UI thread so overlay painting stays silky smooth.
         /// Invokes onCompleted(win, addedRects) from the worker thread; caller marshals back to UI thread.
         /// </summary>
         public static void EnsureDeepScanAsync(
+            FrozenDesktopSnapshot snap,
             WindowSnapItem win,
             uint obsidianPid,
             Func<IntPtr, Rectangle, List<Rectangle>> obsidianRegionsResolver,
@@ -120,7 +122,16 @@ namespace SelectionHelper
                 List<Rectangle> found = new List<Rectangle>();
                 try
                 {
+                    if (snap != null && snap.IsDisposed) return;
                     float dpi = NativeMethods.GetMonitorDpiScaleAt(HelperUtils.RectCenter(win.Bounds));
+
+                    // Layer 1: Win32 child controls (moved off startup path into per-hovered-window worker).
+                    List<Rectangle> win32Rects = CollectWin32ChildRegions(win.Hwnd, win.Bounds);
+                    for (int i = 0; i < win32Rects.Count; i++)
+                    {
+                        AddIfDistinct(found, win32Rects[i], 8);
+                    }
+
                     bool isObsidian = HelperUtils.IsObsidianProcess(win.Pid, obsidianPid, win.ProcessName);
                     if (isObsidian && obsidianRegionsResolver != null)
                     {
@@ -146,6 +157,16 @@ namespace SelectionHelper
                         for (int i = 0; i < uiaRects.Count; i++)
                         {
                             AddIfDistinct(found, uiaRects[i], 8);
+                        }
+                    }
+
+                    // Layer 3: Pixel-CV divider/block fallback executed safely off the UI thread under snap.BitmapLock.
+                    if (snap != null && !snap.IsDisposed && NeedsInnerContentCvFallback(win, found))
+                    {
+                        List<Rectangle> cvRects = SplitWindowByCvRegions(snap, win);
+                        for (int i = 0; i < cvRects.Count; i++)
+                        {
+                            AddIfDistinct(found, cvRects[i], 8);
                         }
                     }
                 }
@@ -336,7 +357,7 @@ namespace SelectionHelper
         /// Checks whether the large central body of a window lacks inner sub-regions
         /// (e.g. Chromium toolbar exposed UIA tabs, leaving the inner page canvas empty).
         /// </summary>
-        public static bool NeedsInnerContentCvFallback(WindowSnapItem win)
+        public static bool NeedsInnerContentCvFallback(WindowSnapItem win, List<Rectangle> extraCandidates = null)
         {
             if (win == null) return false;
             Rectangle client = win.ClientBounds;
@@ -357,17 +378,29 @@ namespace SelectionHelper
                     }
                 }
             }
+            if (extraCandidates != null)
+            {
+                for (int i = 0; i < extraCandidates.Count; i++)
+                {
+                    Rectangle r = extraCandidates[i];
+                    long area = (long)r.Width * r.Height;
+                    if (r.Contains(center) && area < (long)(clientArea * 0.78) && area >= BaseMinArea)
+                    {
+                        bodyInnerCount++;
+                    }
+                }
+            }
             return bodyInnerCount < 2;
         }
 
         /// <summary>
-        /// Layer 3 (UI thread safe): Fast pixel-CV divider & visual-block splitter for opaque / self-drawn windows
+        /// Layer 3 (thread-safe via snap.BitmapLock): Fast pixel-CV divider & visual-block splitter for opaque / self-drawn windows
         /// (e.g. WeChat, PotPlayer, mpv, Flutter, Qt, RDP) when Win32 + UIA yield few sub-regions.
         /// </summary>
         public static List<Rectangle> SplitWindowByCvRegions(FrozenDesktopSnapshot snap, WindowSnapItem win)
         {
             List<Rectangle> outRects = new List<Rectangle>();
-            if (snap == null || snap.DesktopBitmap == null || win == null) return outRects;
+            if (snap == null || snap.IsDisposed || win == null) return outRects;
 
             Rectangle region = Rectangle.Intersect(win.ClientBounds, snap.VirtualBounds);
             if (region.Width < 160 || region.Height < 120) return outRects;

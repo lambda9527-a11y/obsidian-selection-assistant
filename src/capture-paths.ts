@@ -260,3 +260,44 @@ export function normalizeHotkeyString(raw: unknown, fallback = DEFAULT_SCREENSHO
 	const spec = parseHotkeySpec(raw);
 	return spec.valid ? spec.normalized : fallback;
 }
+
+/**
+ * Parses an optional global hotkey string. Empty/whitespace returns a valid disabled spec (`vk: 0`)
+ * and NEVER falls back to `Ctrl+Shift+A`.
+ */
+export function parseOptionalHotkeySpec(raw: string): HotkeySpec {
+	if (!(raw ?? "").trim()) {
+		return {
+			valid: true,
+			normalized: "",
+			ctrl: false,
+			alt: false,
+			shift: false,
+			win: false,
+			key: "",
+			vk: 0,
+		};
+	}
+	return parseHotkeySpec(raw);
+}
+
+/**
+ * Normalizes an optional global hotkey string. Returns "" when empty, invalid, or colliding
+ * (case-insensitively) with `forbiddenNormalized`.
+ */
+export function normalizeOptionalHotkeyString(raw: unknown, forbiddenNormalized?: string): string {
+	if (typeof raw !== "string") return "";
+	const parsed = parseOptionalHotkeySpec(raw);
+	if (!parsed.valid || !parsed.normalized) return "";
+	if (forbiddenNormalized) {
+		const forbiddenParsed = parseOptionalHotkeySpec(forbiddenNormalized);
+		const forbidden = (forbiddenParsed.valid && forbiddenParsed.normalized
+			? forbiddenParsed.normalized
+			: forbiddenNormalized.trim()
+		).toLowerCase();
+		if (forbidden && parsed.normalized.toLowerCase() === forbidden) {
+			return "";
+		}
+	}
+	return parsed.normalized;
+}

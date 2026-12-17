@@ -4,8 +4,31 @@ export type ApiFormat = "anthropic" | "openai";
 export type ReasoningEffort = "none" | "low" | "default";
 export type Editability = "editable" | "readonly" | "unknown";
 export type TriggerKind = "drag" | "dblclick" | "hotkey" | "alt_right_click" | "none";
-export type ToolbarButtonId = "translate" | "copy" | "screenshot" | "explain" | "speak" | "summary" | "optimize_prompt";
+export type ToolbarButtonId =
+	| "translate"
+	| "copy"
+	| "screenshot"
+	| "explain"
+	| "speak"
+	| "summary"
+	| "optimize_prompt"
+	| "screenshot_translate";
 export type CardActionMode = "translate" | "summary" | "optimize_prompt" | "explain";
+export type CardErrorAction = "retry" | "open_settings" | "switch_engine" | "none";
+export type ScreenshotTranslateEngine = "local_ocr" | "vision_llm";
+export type ApiErrorKind =
+	| "auth"
+	| "not_found"
+	| "rate_limit"
+	| "server"
+	| "network"
+	| "timeout"
+	| "stream"
+	| "empty"
+	| "content_filter"
+	| "vision_unsupported"
+	| "bad_request"
+	| "unknown";
 export type ToolbarHoverMap = Partial<Record<ToolbarButtonId, ToolbarButtonId>>;
 export type TtsEngineMode = "system" | "sherpa";
 export type SherpaModelFamily = "kokoro" | "vits" | "matcha" | "kitten";
@@ -95,6 +118,15 @@ export interface SelectionAssistantSettings {
 	screenshotWindowFocusEnabled: boolean;
 	screenshotHotkey: string;
 	screenshotHotkeyDirectCapture: boolean;
+	screenshotTranslateEngine: ScreenshotTranslateEngine;
+	screenshotVisionUseMain: boolean;
+	screenshotVisionApiFormat: ApiFormat;
+	screenshotVisionEndpoint: string;
+	screenshotVisionApiKeySecret: string;
+	screenshotVisionModel: string;
+	screenshotTranslateHotkey: string;
+	screenshotOcrLanguage: string;
+	screenshotTranslateSaveImage: boolean;
 	altRightClickToolbarEnabled: boolean;
 	blacklist: string[];
 }
@@ -142,9 +174,15 @@ export interface SelfTestResult {
 	locked: boolean;
 }
 
+export interface ImageInput {
+	mimeType: "image/png" | "image/jpeg";
+	base64: string;
+}
+
 export interface Prompt {
 	system: string;
 	user: string;
+	image?: ImageInput;
 }
 
 export interface TranslateResult {
@@ -165,6 +203,18 @@ export class TranslationCancelled extends Error {
 	}
 }
 
+export class ApiError extends Error {
+	readonly kind: ApiErrorKind;
+	readonly status?: number;
+
+	constructor(message: string, kind: ApiErrorKind, status?: number) {
+		super(message);
+		this.name = "ApiError";
+		this.kind = kind;
+		this.status = status;
+	}
+}
+
 export type HelperEvent =
 	| {
 			type: "ready";
@@ -174,6 +224,8 @@ export type HelperEvent =
 			kbdHookActive: boolean;
 			voices: VoiceInfo[];
 			defaultPicturesDir?: string;
+			ocrAvailable?: boolean;
+			ocrLanguages?: string[];
 	  }
 	| ({ type: "self_test_result" } & SelfTestResult)
 	| {
@@ -231,6 +283,14 @@ export type HelperEvent =
 			targetLanguage: string;
 	  }
 	| {
+			type: "retry_requested";
+			token: string;
+	  }
+	| {
+			type: "open_settings";
+			tab?: "translation" | "screenshot";
+	  }
+	| {
 			type: "replace_obsidian";
 			token: string;
 			text: string;
@@ -271,6 +331,20 @@ export type HelperEvent =
 			width: number;
 			height: number;
 			reason: string;
+	  }
+	| {
+			type: "screenshot_translate_request";
+			token: string;
+			engine: ScreenshotTranslateEngine;
+			ocrText?: string;
+			ocrLanguage?: string;
+			imageBase64?: string;
+			imageMimeType?: "image/png" | "image/jpeg";
+			width: number;
+			height: number;
+			blockedByBlacklist?: boolean;
+			error?: string;
+			fallbackEngine?: ScreenshotTranslateEngine;
 	  }
 	| {
 			type: "folder_picked";

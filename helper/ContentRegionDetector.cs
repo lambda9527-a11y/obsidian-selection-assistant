@@ -91,7 +91,7 @@ namespace SelectionHelper
             Func<IntPtr, Rectangle> obsidianContentResolver)
         {
             ContentDetectResult fallback = BuildFallback(targetWindow, baseRect);
-            if (snap == null || snap.DesktopBitmap == null) return fallback;
+            if (snap == null || snap.IsDisposed) return fallback;
 
             if (targetWindow == null)
             {
@@ -738,7 +738,7 @@ namespace SelectionHelper
             gh = 0;
             step = 1;
 
-            if (snap == null || snap.DesktopBitmap == null) return false;
+            if (snap == null) return false;
             Rectangle clipped = Rectangle.Intersect(screenRegion, snap.VirtualBounds);
             if (clipped.Width < 40 || clipped.Height < 40) return false;
 
@@ -749,40 +749,44 @@ namespace SelectionHelper
             gh = clipped.Height / step;
             if (gw < minGridSize || gh < minGridSize) return false;
 
-            BitmapData bd = null;
-            try
+            lock (snap.BitmapLock)
             {
-                Rectangle lockRect = new Rectangle(srcX, srcY, clipped.Width, clipped.Height);
-                bd = snap.DesktopBitmap.LockBits(lockRect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
-                int stride = Math.Abs(bd.Stride);
-                byte[] raw = new byte[stride * clipped.Height];
-                Marshal.Copy(bd.Scan0, raw, 0, raw.Length);
+                if (snap.IsDisposed || snap.DesktopBitmap == null) return false;
+                BitmapData bd = null;
+                try
+                {
+                    Rectangle lockRect = new Rectangle(srcX, srcY, clipped.Width, clipped.Height);
+                    bd = snap.DesktopBitmap.LockBits(lockRect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                    int stride = bd.Stride;
+                    int absStride = Math.Abs(stride);
+                    byte[] rowBuf = new byte[absStride];
 
-                gray = new byte[gw * gh];
-                for (int y = 0; y < gh; y++)
-                {
-                    int rawRow = (y * step) * stride;
-                    int dstRow = y * gw;
-                    for (int x = 0; x < gw; x++)
+                    gray = new byte[gw * gh];
+                    for (int y = 0; y < gh; y++)
                     {
-                        int off = rawRow + (x * step) * 4;
-                        int b = raw[off];
-                        int g = raw[off + 1];
-                        int r = raw[off + 2];
-                        gray[dstRow + x] = (byte)((r * 77 + g * 150 + b * 29) >> 8);
+                        Marshal.Copy(IntPtr.Add(bd.Scan0, (y * step) * stride), rowBuf, 0, absStride);
+                        int dstRow = y * gw;
+                        for (int x = 0; x < gw; x++)
+                        {
+                            int off = (x * step) * 4;
+                            int b = rowBuf[off];
+                            int g = rowBuf[off + 1];
+                            int r = rowBuf[off + 2];
+                            gray[dstRow + x] = (byte)((r * 77 + g * 150 + b * 29) >> 8);
+                        }
                     }
+                    return true;
                 }
-                return true;
-            }
-            catch
-            {
-                return false;
-            }
-            finally
-            {
-                if (bd != null)
+                catch
                 {
-                    try { snap.DesktopBitmap.UnlockBits(bd); } catch { }
+                    return false;
+                }
+                finally
+                {
+                    if (bd != null && snap.DesktopBitmap != null)
+                    {
+                        try { snap.DesktopBitmap.UnlockBits(bd); } catch { }
+                    }
                 }
             }
         }

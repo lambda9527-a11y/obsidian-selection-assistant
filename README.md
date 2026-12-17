@@ -15,14 +15,15 @@ A Windows global floating selection toolbar plugin for [Obsidian](https://obsidi
   - 6 customizable & reorderable actions: **Copy** (with instant toast + auto-close), **Translate**, **Read Aloud**, **Screenshot**, **Summary**, and **Prompt Optimization**.
   - Shows up to 4 buttons by default and folds extra actions behind a `»` / `«` toggle; draggable via grip (`⋮⋮`) without stealing focus (`WS_EX_NOACTIVATE`).
   - Built-in **East 24 Solar Terms (中国 24 节气)** and **West Holidays (西方主流节日)** skin galleries, independent toolbar UI scale, translation font zoom, and customizable bold/text color.
-- **Streaming AI Card + In-Place Replacement / 流式 AI 卡片与输入框原位替换**
-  - Supports **OpenAI-compatible** (`/chat/completions`) and **Anthropic** (`/v1/messages`) APIs with SSE streaming, automatic source language detection, smart primary/secondary target flipping, and in-place replacement in editable inputs.
-  - Supports **Custom Translation Prompts** and **Inline / Local / Vault `SKILL.md` Skills** (strictly scoped to `Translate`; never bleeds into `Summary` or `Optimize Prompt`).
+- **Streaming AI Card + In-Place Replacement + Error Recovery / 流式 AI 卡片与原位替换**
+  - Supports **OpenAI-compatible** (`/chat/completions`) and **Anthropic** (`/v1/messages`) APIs with SSE streaming, automatic source language detection, smart primary/secondary target flipping, structured word dictionary cards, in-place replacement in editable inputs, stall watchdog + non-blocking O(N) RTF streaming, and contextual **Retry** / **Open Settings** error recovery buttons.
+  - Supports **Custom Translation Prompts** and **Inline / Local / Vault `SKILL.md` Skills** (strictly scoped to `Translate`; never bleeds into `Summary`, `Explain`, or `Optimize Prompt`).
 - **Offline Pure-CPU Neural TTS / 本地纯 CPU 离线神经语音朗读**
   - One-click downloadable **Sherpa-ONNX (`v1.13.8`)** neural models (Kokoro / Matcha / Kitten / Piper / MeloTTS) with Win32 `waveOut` streaming, 5-minute idle memory unload, custom local model directory import, and automatic Windows `System.Speech` fallback.
-  - Hover popup menu (`播放原文` / `播放译文`) at the bottom-right of completed translation cards.
-- **Smart & Scrolling Screenshots / 智能截图与长图拼接**
-  - Fullscreen, cursor window/sub-region auto-focus, **Content-Only (`仅正文`)** visual + UIA main-viewport extraction, and **Long-Scroll Stitching (`截取长图`)** with sticky header/footer & static sidebar filtering.
+  - Hover popup menu (`播放原文` / `播放译文` / `播放解释`) at the bottom-right of completed cards.
+- **Smart, Long-Scroll & Screenshot Translation / 智能截图、自适应长图与截图翻译**
+  - Fullscreen, cursor window/sub-region auto-focus with zero-alpha pre-baked smooth dim overlay, **Content-Only (`仅正文`)** visual + UIA main-viewport extraction, and **Long-Scroll Stitching (`截取长图`)** with 2D trimmed multi-band consensus, ultrawide/sidebar masking, and calibrated sub-notch auto-scroll.
+  - **Screenshot Translation (`截图翻译`)**: Defaults to local **Windows WinRT OCR** (with 2× small-font upscaling & 2D visual-row layout reconstruction; pixels stay on-device) or optional **Multimodal Vision LLM** (main or independent Vision Profile) with one-click engine switch on failure.
   - Copies to clipboard and saves timestamped `.png` files to the OS-native Pictures folder (or custom directory).
 - **Organized 7-Tab Settings UI / 7 标签分类设置页**
   - `常规` / `外观与布局` / `翻译服务` / `提示词与 Skill` / `离线朗读` / `截图与唤起` / `安全与诊断` — accessible WAI-ARIA tabs with live status indicators and overview cards.
@@ -45,7 +46,7 @@ A Windows global floating selection toolbar plugin for [Obsidian](https://obsidi
 | --- | --- | --- | --- |
 | Obsidian Plugin Host | `src/*.ts`, `styles.css` | TypeScript (zero runtime npm deps), `esbuild` | Settings UI, LLM SSE client, custom prompt/skill loader, Sherpa model downloader, NDJSON IPC bridge |
 | Native Windows Helper | `helper/*.cs` | C# 5.0 (`.NET Framework 4.8` `csc.exe`, zero external SDK) | Global low-level mouse/keyboard hooks, UI Automation, WinForms non-activating overlays, GDI+ screenshot/stitching, Sherpa-ONNX P/Invoke + WaveOut + `System.Speech` |
-| Automated Tests | `test/*.test.ts` | Node built-in `node:test` (`132` tests / `40` suites) | Policy, language detection, connection security, prompt anti-injection, skills, skins, capture paths, offline TTS & downloader, settings navigation |
+| Automated Tests | `test/*.test.ts` | Node built-in `node:test` (`177` tests / `49` suites) | Policy, language detection, connection security, streaming watchdog, prompt anti-injection, skills, skins, capture paths, offline TTS & downloader, settings navigation |
 
 ---
 

@@ -5,12 +5,13 @@ import { corsSafeFetch } from "./http.ts";
 import type { Language } from "./languages.ts";
 import { translateWithOpenAI } from "./openai.ts";
 import {
+	buildImageTranslationPrompt,
 	buildSelectionExplainPrompt,
 	buildSelectionPromptOptimizationPrompt,
 	buildSelectionSummaryPrompt,
 	buildSelectionTranslationPrompt,
 } from "./prompt.ts";
-import type { ActiveSkillInstruction, CardActionMode, FetchFn, Prompt, TranslationJob } from "./types.ts";
+import type { ActiveSkillInstruction, CardActionMode, FetchFn, ImageInput, Prompt, TranslationJob } from "./types.ts";
 
 export interface SelectionTranslateRequest {
 	text: string;
@@ -41,6 +42,31 @@ export function startSelectionTranslation(conn: Connection, req: SelectionTransl
 			wordDictionaryCard: req.wordDictionaryCard,
 		});
 	}
+	const fetchFn = req.fetchFn ?? corsSafeFetch;
+	return conn.format === "openai"
+		? translateWithOpenAI(conn, prompt, req.onText, fetchFn, req.onReasoning)
+		: translateWithAnthropic(conn, prompt, req.onText, fetchFn);
+}
+
+export interface ImageTranslateRequest {
+	image: ImageInput;
+	primary: Language;
+	secondary: Language;
+	explicitTarget?: Language;
+	customPrompt?: string;
+	skills?: readonly ActiveSkillInstruction[];
+	onText: (delta: string) => void;
+	onReasoning?: (delta: string) => void;
+	fetchFn?: FetchFn;
+}
+
+export function startImageTranslation(conn: Connection, req: ImageTranslateRequest): TranslationJob {
+	const prompt = buildImageTranslationPrompt(req.primary, req.secondary, {
+		explicitTarget: req.explicitTarget,
+		customPrompt: req.customPrompt,
+		skills: req.skills,
+		image: req.image,
+	});
 	const fetchFn = req.fetchFn ?? corsSafeFetch;
 	return conn.format === "openai"
 		? translateWithOpenAI(conn, prompt, req.onText, fetchFn, req.onReasoning)

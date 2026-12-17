@@ -1,4 +1,4 @@
-import type { ApiFormat, ReasoningEffort } from "./types.ts";
+import type { ApiFormat, ReasoningEffort, SelectionAssistantSettings } from "./types.ts";
 
 export const ANTHROPIC_ENDPOINT = "https://api.anthropic.com";
 export const DEFAULT_CLAUDE_MODEL = "claude-sonnet-4-6";
@@ -27,11 +27,17 @@ export interface Connection {
 export interface ApiKeys {
 	anthropic: string | null;
 	custom: string | null;
+	vision?: string | null;
 }
 
 export type Endpoint = Omit<Connection, "model" | "maxTokens">;
 
-export class ConfigError extends Error {}
+export class ConfigError extends Error {
+	constructor(message?: string) {
+		super(message);
+		this.name = "ConfigError";
+	}
+}
 
 export function isLoopbackHost(hostname: string): boolean {
 	const low = hostname.trim().toLowerCase();
@@ -119,4 +125,62 @@ export function resolveConnection(settings: ConnectionSettings, keys: ApiKeys): 
 		maxTokens: settings.maxTokens > 0 ? Math.floor(settings.maxTokens) : undefined,
 		...(reasoningEffort ? { reasoningEffort } : {}),
 	};
+}
+
+export type VisionConnectionSettings = Pick<
+	SelectionAssistantSettings,
+	| "apiFormat"
+	| "endpoint"
+	| "model"
+	| "maxTokens"
+	| "reasoningEffort"
+	| "screenshotVisionUseMain"
+	| "screenshotVisionApiFormat"
+	| "screenshotVisionEndpoint"
+	| "screenshotVisionModel"
+>;
+
+export function resolveVisionConnection(settings: VisionConnectionSettings, keys: ApiKeys): Connection {
+	if (settings.screenshotVisionUseMain) {
+		const conn = resolveConnection(settings, keys);
+		const { reasoningEffort: _omitted, ...withoutReasoning } = conn;
+		return withoutReasoning;
+	}
+
+	const format = settings.screenshotVisionApiFormat;
+	const normalizedEp = normalizeEndpoint(format, settings.screenshotVisionEndpoint);
+	if (format === "openai" && !normalizedEp) {
+		throw new ConfigError("请在「设置 → 截图与唤起 → 截图翻译」中填写视觉模型的 OpenAI 兼容服务地址 (Endpoint)。");
+	}
+
+	const visionKeys: ApiKeys = {
+		anthropic: keys.vision ?? null,
+		custom: keys.vision ?? null,
+	};
+
+	try {
+		return resolveConnection(
+			{
+				apiFormat: format,
+				endpoint: settings.screenshotVisionEndpoint,
+				model: settings.screenshotVisionModel,
+				maxTokens: settings.maxTokens,
+				reasoningEffort: "default",
+			},
+			visionKeys,
+		);
+	} catch (err) {
+		if (err instanceof ConfigError) {
+			if (err.message.includes("API Key") && err.message.includes("未配置")) {
+				throw new ConfigError("未配置视觉模型 API Key，请在「设置 → 截图与唤起 → 截图翻译」中绑定视觉模型 Secret。");
+			}
+			if (err.message.includes("模型名称")) {
+				throw new ConfigError("请在「设置 → 截图与唤起 → 截图翻译」中填写视觉模型名称。");
+			}
+			if (!err.message.includes("视觉模型")) {
+				throw new ConfigError(`视觉模型配置错误：${err.message}`);
+			}
+		}
+		throw err;
+	}
 }

@@ -1,16 +1,20 @@
-import type {
-	CustomTtsModelEntry,
-	DiagnosticRecord,
-	Editability,
-	HelperEvent,
-	SelectionAssistantSettings,
-	ToolbarButtonId,
-	ToolbarHoverMap,
-	TriggerKind,
-	TtsEngineMode,
+import {
+	ApiError,
+	type ApiErrorKind,
+	type CardErrorAction,
+	type CustomTtsModelEntry,
+	type DiagnosticRecord,
+	type Editability,
+	type HelperEvent,
+	type ScreenshotTranslateEngine,
+	type SelectionAssistantSettings,
+	type ToolbarButtonId,
+	type ToolbarHoverMap,
+	type TriggerKind,
+	type TtsEngineMode,
 } from "./types.ts";
 import { DEFAULT_SCREENSHOT_HOTKEY } from "./capture-paths.ts";
-import { DEFAULT_CUSTOM_SECRET, DEFAULT_OPENAI_ENDPOINT, DEFAULT_OPENAI_MODEL } from "./connection.ts";
+import { ConfigError, DEFAULT_CUSTOM_SECRET, DEFAULT_OPENAI_ENDPOINT, DEFAULT_OPENAI_MODEL } from "./connection.ts";
 import { DEFAULT_EAST_SKIN_ID, DEFAULT_WEST_SKIN_ID } from "./skins.ts";
 import { DEFAULT_TRANSLATION_CUSTOM_PROMPT } from "./translation-skills.ts";
 
@@ -59,7 +63,7 @@ export const MAX_TOOLBAR_SCALE = 160;
 export const MIN_FONT_SCALE = 80;
 export const MAX_FONT_SCALE = 180;
 export const MAX_VISIBLE_TOOLBAR_BUTTONS = 4;
-export const TOOLBAR_LAYOUT_VERSION = 2;
+export const TOOLBAR_LAYOUT_VERSION = 3;
 export const DEFAULT_TOOLBAR_ORDER: readonly ToolbarButtonId[] = [
 	"translate",
 	"copy",
@@ -68,11 +72,13 @@ export const DEFAULT_TOOLBAR_ORDER: readonly ToolbarButtonId[] = [
 	"speak",
 	"summary",
 	"optimize_prompt",
+	"screenshot_translate",
 ];
 export const DEFAULT_TOOLBAR_HOVER_MAP: Readonly<ToolbarHoverMap> = {
 	translate: "speak",
 	explain: "summary",
 	copy: "optimize_prompt",
+	screenshot: "screenshot_translate",
 };
 const TOOLBAR_BUTTON_SET = new Set<string>(DEFAULT_TOOLBAR_ORDER);
 const VALID_TRIGGERS = new Set<TriggerKind>(["drag", "dblclick", "hotkey", "alt_right_click"]);
@@ -143,12 +149,10 @@ export function resolveToolbarLayout(
 	}
 
 	const savedVersion = saved.toolbarLayoutVersion;
-	const isLegacy =
-		typeof savedVersion !== "number" ||
-		!Number.isFinite(savedVersion) ||
-		savedVersion < TOOLBAR_LAYOUT_VERSION;
+	const normalizedVersion =
+		typeof savedVersion === "number" && Number.isFinite(savedVersion) ? Math.trunc(savedVersion) : 0;
 
-	if (isLegacy) {
+	if (normalizedVersion < 2) {
 		return {
 			toolbarOrder: [...DEFAULT_TOOLBAR_ORDER],
 			toolbarHoverEnabled: true,
@@ -158,14 +162,40 @@ export function resolveToolbarLayout(
 		};
 	}
 
+	const toolbarOrder = normalizeToolbarOrder(saved.toolbarOrder);
+	const toolbarHoverEnabled = typeof saved.toolbarHoverEnabled === "boolean" ? saved.toolbarHoverEnabled : true;
+	const toolbarHoverMap =
+		saved.toolbarHoverMap === undefined
+			? { ...DEFAULT_TOOLBAR_HOVER_MAP }
+			: normalizeToolbarHoverMap(saved.toolbarHoverMap);
+
+	if (normalizedVersion < TOOLBAR_LAYOUT_VERSION) {
+		if (saved.toolbarHoverMap !== undefined) {
+			const rawMap =
+				saved.toolbarHoverMap && typeof saved.toolbarHoverMap === "object" && !Array.isArray(saved.toolbarHoverMap)
+					? (saved.toolbarHoverMap as Record<string, unknown>)
+					: null;
+			const hasExplicitScreenshotKey =
+				rawMap !== null && Object.keys(rawMap).some((key) => key.trim().toLowerCase() === "screenshot");
+			const hasScreenshotTranslateValue = Object.values(toolbarHoverMap).includes("screenshot_translate");
+			if (!hasExplicitScreenshotKey && !hasScreenshotTranslateValue) {
+				toolbarHoverMap.screenshot = "screenshot_translate";
+			}
+		}
+		return {
+			toolbarOrder,
+			toolbarHoverEnabled,
+			toolbarHoverMap,
+			toolbarLayoutVersion: TOOLBAR_LAYOUT_VERSION,
+			migrated: true,
+		};
+	}
+
 	return {
-		toolbarOrder: normalizeToolbarOrder(saved.toolbarOrder),
-		toolbarHoverEnabled: typeof saved.toolbarHoverEnabled === "boolean" ? saved.toolbarHoverEnabled : true,
-		toolbarHoverMap:
-			saved.toolbarHoverMap === undefined
-				? { ...DEFAULT_TOOLBAR_HOVER_MAP }
-				: normalizeToolbarHoverMap(saved.toolbarHoverMap),
-		toolbarLayoutVersion: Math.trunc(savedVersion),
+		toolbarOrder,
+		toolbarHoverEnabled,
+		toolbarHoverMap,
+		toolbarLayoutVersion: normalizedVersion,
 		migrated: false,
 	};
 }
@@ -244,6 +274,15 @@ export const DEFAULT_SETTINGS: SelectionAssistantSettings = {
 	screenshotWindowFocusEnabled: true,
 	screenshotHotkey: DEFAULT_SCREENSHOT_HOTKEY,
 	screenshotHotkeyDirectCapture: false,
+	screenshotTranslateEngine: "local_ocr",
+	screenshotVisionUseMain: true,
+	screenshotVisionApiFormat: "openai",
+	screenshotVisionEndpoint: "",
+	screenshotVisionApiKeySecret: "",
+	screenshotVisionModel: "",
+	screenshotTranslateHotkey: "",
+	screenshotOcrLanguage: "auto",
+	screenshotTranslateSaveImage: false,
 	altRightClickToolbarEnabled: true,
 	blacklist: [...DEFAULT_BLACKLIST],
 };
@@ -257,6 +296,10 @@ export function normalizeProcessName(raw: string): string {
 
 export function normalizeTtsEngine(raw: unknown): TtsEngineMode {
 	return raw === "sherpa" ? "sherpa" : "system";
+}
+
+export function normalizeScreenshotTranslateEngine(raw: unknown): ScreenshotTranslateEngine {
+	return raw === "vision_llm" ? "vision_llm" : "local_ocr";
 }
 
 function clampInt(raw: unknown, min: number, max: number, fallback: number): number {
@@ -336,6 +379,43 @@ export function isProcessInList(processName: string, list: readonly string[]): b
 	return list.some((entry) => normalizeProcessName(entry) === clean);
 }
 
+export function classifyTranslationError(
+	err: unknown,
+	timedOut: boolean,
+	opts?: { allowOcrFallback?: boolean },
+): { errorAction: CardErrorAction; kind: ApiErrorKind | "config"; fallbackEngine?: ScreenshotTranslateEngine } {
+	if (timedOut) {
+		return { errorAction: "retry", kind: "timeout" };
+	}
+	if (err instanceof ConfigError || (err instanceof Error && err.name === "ConfigError")) {
+		return { errorAction: "open_settings", kind: "config" };
+	}
+	if (err instanceof ApiError) {
+		switch (err.kind) {
+			case "auth":
+			case "not_found":
+				return { errorAction: "open_settings", kind: err.kind };
+			case "vision_unsupported":
+				if (opts?.allowOcrFallback) {
+					return { errorAction: "switch_engine", kind: "vision_unsupported", fallbackEngine: "local_ocr" };
+				}
+				return { errorAction: "open_settings", kind: "vision_unsupported" };
+			case "content_filter":
+			case "bad_request":
+				return { errorAction: "none", kind: err.kind };
+			case "rate_limit":
+			case "server":
+			case "network":
+			case "timeout":
+			case "stream":
+			case "empty":
+			case "unknown":
+				return { errorAction: "retry", kind: err.kind };
+		}
+	}
+	return { errorAction: "retry", kind: "unknown" };
+}
+
 export function canOfferReplace(editability: Editability, processName: string, terminals: readonly string[] = DEFAULT_TERMINALS): boolean {
 	if (isProcessInList(processName, terminals)) return false;
 	if (editability === "readonly") return false;
@@ -384,33 +464,90 @@ export class DiagnosticBuffer {
 	}
 }
 
+export const MAX_NDJSON_LINE_CHARS = 8 * 1024 * 1024;
+
 /**
- * Incremental NDJSON line parser tolerant of CRLF and partial chunk boundaries.
+ * Incremental NDJSON line parser tolerant of CRLF, partial chunk boundaries,
+ * and bounded against oversized single-line overflow (> 8MB).
  */
 export class NdjsonLineParser {
 	private buffer = "";
+	private droppingOverflowLine = false;
+	private droppedChars = 0;
+	private readonly onOverflow?: (droppedBytes: number) => void;
+	private readonly maxLineChars: number;
+
+	constructor(onOverflow?: (droppedBytes: number) => void, maxLineChars = MAX_NDJSON_LINE_CHARS) {
+		this.onOverflow = onOverflow;
+		this.maxLineChars = Math.max(1, Math.trunc(maxLineChars));
+	}
 
 	push(chunk: string): HelperEvent[] {
-		this.buffer += chunk;
-		const lines = this.buffer.split(/\r?\n/);
-		this.buffer = lines.pop() ?? "";
 		const events: HelperEvent[] = [];
-		for (const raw of lines) {
-			const trimmed = raw.trim();
-			if (!trimmed) continue;
-			try {
-				const parsed = JSON.parse(trimmed);
-				if (parsed && typeof parsed === "object" && typeof parsed.type === "string") {
-					events.push(parsed as HelperEvent);
+		let pos = 0;
+		const len = chunk.length;
+
+		while (pos < len) {
+			const nlIdx = chunk.indexOf("\n", pos);
+			if (this.droppingOverflowLine) {
+				if (nlIdx === -1) {
+					this.droppedChars += len - pos;
+					pos = len;
+				} else {
+					this.droppedChars += nlIdx - pos;
+					const dropped = this.droppedChars;
+					this.droppingOverflowLine = false;
+					this.droppedChars = 0;
+					this.onOverflow?.(dropped);
+					pos = nlIdx + 1;
 				}
-			} catch {
-				// Ignore non-JSON noise lines.
+				continue;
+			}
+
+			if (nlIdx === -1) {
+				const remLen = len - pos;
+				if (this.buffer.length + remLen > this.maxLineChars) {
+					this.droppingOverflowLine = true;
+					this.droppedChars = this.buffer.length + remLen;
+					this.buffer = "";
+				} else {
+					this.buffer += pos === 0 ? chunk : chunk.slice(pos);
+				}
+				pos = len;
+			} else {
+				const segLen = nlIdx - pos;
+				if (this.buffer.length + segLen > this.maxLineChars) {
+					const dropped = this.buffer.length + segLen;
+					this.buffer = "";
+					this.onOverflow?.(dropped);
+				} else {
+					const line = this.buffer + chunk.slice(pos, nlIdx);
+					this.buffer = "";
+					this.tryParseLine(line, events);
+				}
+				pos = nlIdx + 1;
 			}
 		}
+
 		return events;
+	}
+
+	private tryParseLine(raw: string, events: HelperEvent[]): void {
+		const trimmed = raw.trim();
+		if (!trimmed) return;
+		try {
+			const parsed = JSON.parse(trimmed);
+			if (parsed && typeof parsed === "object" && typeof parsed.type === "string") {
+				events.push(parsed as HelperEvent);
+			}
+		} catch {
+			// Ignore non-JSON noise lines.
+		}
 	}
 
 	reset(): void {
 		this.buffer = "";
+		this.droppingOverflowLine = false;
+		this.droppedChars = 0;
 	}
 }

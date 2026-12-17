@@ -7,6 +7,7 @@ import {
 	normalizeEndpoint,
 	resolveConnection,
 	resolveEndpoint,
+	resolveVisionConnection,
 } from "../src/connection.ts";
 
 describe("normalizeEndpoint", () => {
@@ -135,6 +136,148 @@ describe("resolveConnection", () => {
 					{ anthropic: null, custom: "sk-local" },
 				),
 			ConfigError,
+		);
+	});
+});
+
+describe("resolveVisionConnection", () => {
+	const baseSettings = {
+		apiFormat: "openai" as const,
+		endpoint: "http://127.0.0.1:8318/v1",
+		model: "gpt-4o-mini",
+		maxTokens: 2048,
+		reasoningEffort: "low" as const,
+		screenshotVisionUseMain: true,
+		screenshotVisionApiFormat: "openai" as const,
+		screenshotVisionEndpoint: "",
+		screenshotVisionModel: "",
+	};
+
+	it("reuses main connection and strips reasoningEffort when screenshotVisionUseMain is true", () => {
+		const conn = resolveVisionConnection(baseSettings, {
+			anthropic: null,
+			custom: "sk-main",
+			vision: "sk-vision-ignored",
+		});
+		assert.equal(conn.format, "openai");
+		assert.equal(conn.endpoint, "http://127.0.0.1:8318/v1");
+		assert.equal(conn.apiKey, "sk-main");
+		assert.equal(conn.model, "gpt-4o-mini");
+		assert.equal(conn.maxTokens, 2048);
+		assert.equal("reasoningEffort" in conn, false);
+		assert.equal(conn.reasoningEffort, undefined);
+	});
+
+	it("resolves independent OpenAI vision profile with keys.vision and omits reasoningEffort", () => {
+		const conn = resolveVisionConnection(
+			{
+				...baseSettings,
+				screenshotVisionUseMain: false,
+				screenshotVisionApiFormat: "openai",
+				screenshotVisionEndpoint: "https://vision.example.com/v1/chat/completions/",
+				screenshotVisionModel: "qwen2.5-vl-72b",
+			},
+			{
+				anthropic: "sk-ant-main",
+				custom: "sk-main",
+				vision: "sk-vision-secret",
+			},
+		);
+		assert.equal(conn.format, "openai");
+		assert.equal(conn.endpoint, "https://vision.example.com/v1");
+		assert.equal(conn.official, false);
+		assert.equal(conn.apiKey, "sk-vision-secret");
+		assert.equal(conn.model, "qwen2.5-vl-72b");
+		assert.equal(conn.maxTokens, 2048);
+		assert.equal("reasoningEffort" in conn, false);
+	});
+
+	it("resolves independent Anthropic official vision profile and defaults official model", () => {
+		const conn = resolveVisionConnection(
+			{
+				...baseSettings,
+				screenshotVisionUseMain: false,
+				screenshotVisionApiFormat: "anthropic",
+				screenshotVisionEndpoint: "",
+				screenshotVisionModel: "",
+			},
+			{
+				anthropic: null,
+				custom: "sk-main",
+				vision: "sk-ant-vision",
+			},
+		);
+		assert.equal(conn.format, "anthropic");
+		assert.equal(conn.endpoint, ANTHROPIC_ENDPOINT);
+		assert.equal(conn.official, true);
+		assert.equal(conn.apiKey, "sk-ant-vision");
+		assert.equal(conn.model, DEFAULT_CLAUDE_MODEL);
+		assert.equal("reasoningEffort" in conn, false);
+	});
+
+	it("throws clear ConfigError mentioning 视觉模型 when independent vision endpoint, model, key, or scheme is invalid", () => {
+		// Missing OpenAI endpoint
+		assert.throws(
+			() =>
+				resolveVisionConnection(
+					{
+						...baseSettings,
+						screenshotVisionUseMain: false,
+						screenshotVisionApiFormat: "openai",
+						screenshotVisionEndpoint: "   ",
+						screenshotVisionModel: "gpt-4o",
+					},
+					{ anthropic: null, custom: "sk-main", vision: "sk-v" },
+				),
+			(err: unknown) => err instanceof ConfigError && /视觉模型/.test(err.message),
+		);
+
+		// Missing model for non-official endpoint
+		assert.throws(
+			() =>
+				resolveVisionConnection(
+					{
+						...baseSettings,
+						screenshotVisionUseMain: false,
+						screenshotVisionApiFormat: "openai",
+						screenshotVisionEndpoint: "https://vision.example.com/v1",
+						screenshotVisionModel: "  ",
+					},
+					{ anthropic: null, custom: "sk-main", vision: "sk-v" },
+				),
+			(err: unknown) => err instanceof ConfigError && /视觉模型/.test(err.message),
+		);
+
+		// Missing key for official Anthropic vision endpoint
+		assert.throws(
+			() =>
+				resolveVisionConnection(
+					{
+						...baseSettings,
+						screenshotVisionUseMain: false,
+						screenshotVisionApiFormat: "anthropic",
+						screenshotVisionEndpoint: "",
+						screenshotVisionModel: "claude-sonnet-4-6",
+					},
+					{ anthropic: "sk-main-should-not-leak", custom: null, vision: null },
+				),
+			(err: unknown) => err instanceof ConfigError && /视觉模型/.test(err.message),
+		);
+
+		// Remote plaintext http:// with vision key rejected
+		assert.throws(
+			() =>
+				resolveVisionConnection(
+					{
+						...baseSettings,
+						screenshotVisionUseMain: false,
+						screenshotVisionApiFormat: "openai",
+						screenshotVisionEndpoint: "http://remote.example.com/v1",
+						screenshotVisionModel: "gpt-4o",
+					},
+					{ anthropic: null, custom: null, vision: "sk-v" },
+				),
+			(err: unknown) => err instanceof ConfigError && /视觉模型/.test(err.message),
 		);
 	});
 });

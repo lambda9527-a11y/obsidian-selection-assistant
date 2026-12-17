@@ -21,7 +21,7 @@ namespace SelectionHelper
         public int TranslationFontScale = 100;
         public bool ToolbarFontBold = true;
         public string ToolbarTextColor = "";
-        public string[] ToolbarOrder = new string[] { "translate", "copy", "screenshot", "explain", "speak", "summary", "optimize_prompt" };
+        public string[] ToolbarOrder = new string[] { "translate", "copy", "screenshot", "explain", "speak", "summary", "optimize_prompt", "screenshot_translate" };
         public bool ToolbarHoverEnabled = true;
         public Dictionary<string, string> ToolbarHoverMap = new Dictionary<string, string>(StringComparer.Ordinal);
         public string ScreenshotSaveDir = "";
@@ -33,6 +33,17 @@ namespace SelectionHelper
         public bool ScreenshotHotkeyWin = false;
         public int ScreenshotHotkeyVk = 0x41;
         public bool ScreenshotHotkeyDirectCapture = false;
+        public string ScreenshotTranslateEngine = "local_ocr";
+        public string ScreenshotOcrLanguage = "auto";
+        public bool ScreenshotTranslateSaveImage = false;
+        public string ScreenshotTranslateHotkey = "";
+        public bool ScreenshotTranslateHotkeyCtrl = false;
+        public bool ScreenshotTranslateHotkeyAlt = false;
+        public bool ScreenshotTranslateHotkeyShift = false;
+        public bool ScreenshotTranslateHotkeyWin = false;
+        public int ScreenshotTranslateHotkeyVk = 0;
+        public string PrimaryTargetLanguage = "zh-Hans";
+        public string SecondaryTargetLanguage = "en";
         public bool AltRightClickToolbarEnabled = true;
         public string Theme = "dark";
         public string SkinId = "default";
@@ -70,6 +81,7 @@ namespace SelectionHelper
             ToolbarHoverMap["translate"] = "speak";
             ToolbarHoverMap["explain"] = "summary";
             ToolbarHoverMap["copy"] = "optimize_prompt";
+            ToolbarHoverMap["screenshot"] = "screenshot_translate";
         }
     }
 

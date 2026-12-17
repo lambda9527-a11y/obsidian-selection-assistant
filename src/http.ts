@@ -51,6 +51,10 @@ export async function corsSafeFetch(input: RequestInfo | URL, init?: RequestInit
 		if (!(err instanceof TypeError) || init?.signal?.aborted) throw err;
 	}
 	const res = await viaRequestUrl(url, init);
-	corsBlockedOrigins.add(origin);
+	// Only permanently cache as CORS-blocked when the server actually omits Access-Control-Allow-Origin.
+	// Transient network drops on CORS-enabled origins (e.g. local proxy restarts) must not disable SSE streaming.
+	if (!res.headers.get("access-control-allow-origin")) {
+		corsBlockedOrigins.add(origin);
+	}
 	return res;
 }

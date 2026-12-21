@@ -11,7 +11,7 @@
 	},
 	"homepage": "https://github.com/lambda9527-a11y/obsidian-selection-assistant#readme",
 	"bugs": "https://github.com/lambda9527-a11y/obsidian-selection-assistant/issues",
-	"description": "Global Windows floating selection toolbar for Obsidian: streaming AI translation with input replacement, summary, prompt optimization, offline CPU neural TTS, and smart/long screenshots.",
+	"description": "Global macOS & Windows floating selection toolbar for Obsidian: streaming AI translation with input replacement, explanation, summary, prompt optimization, offline CPU neural TTS, and smart/long screenshots.",
 	"keywords": [
 		"obsidian",
 		"obsidian-plugin",
@@ -19,11 +19,13 @@
 		"tts",
 		"sherpa-onnx",
 		"screenshot",
-		"windows"
+		"windows",
+		"macos"
 	],
 	"scripts": {
 		"typecheck": "tsc --noEmit --noUnusedLocals --noUnusedParameters",
 		"build:helper": "node scripts/build-helper.mjs",
+		"build:helper:macos": "node scripts/build-helper-macos.mjs",
 		"build:plugin": "tsc --noEmit && node esbuild.config.mjs",
 		"build": "npm run build:helper && npm run build:plugin",
 		"test": "node --test --experimental-strip-types test/*.test.ts"

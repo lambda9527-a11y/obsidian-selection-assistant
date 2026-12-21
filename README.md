@@ -1,8 +1,8 @@
 # Obsidian Selection Assistant
 
-A Windows global floating selection toolbar plugin for [Obsidian](https://obsidian.md) — bringing Doubao-style cross-app text selection, streaming AI translation (with in-place input replacement), summary, prompt optimization, pure-CPU offline neural TTS, and smart/long-scroll screenshot capture across Windows desktop applications.
+A macOS & Windows global floating selection toolbar plugin for [Obsidian](https://obsidian.md) — bringing Doubao-style cross-app text selection, streaming AI translation (with in-place input replacement), explanation, summary, prompt optimization, pure-CPU offline neural TTS, and smart/long-scroll screenshot capture across desktop applications.
 
-> **平台支持**：当前仅支持 **Windows 10 / 11 (x64)** 桌面端（依赖系统内置 `.NET Framework 4.8` 编译与运行原生 `selection-helper.exe`），兼容 Obsidian `>= 1.11.4`。
+> **平台支持**：支持 **Windows 10 / 11 (x64)**（原生 `selection-helper.exe`，依赖 `.NET Framework 4.8`）与 **macOS 13+ (universal2)**（原生 `selection-helper-darwin`，含无障碍/Vision OCR/Sherpa-ONNX 适配），并内置 Obsidian 内部划词与剪贴板图片翻译回退模式；兼容 Obsidian `>= 1.11.4`。
 
 ---
 
@@ -23,7 +23,7 @@ A Windows global floating selection toolbar plugin for [Obsidian](https://obsidi
   - Hover popup menu (`播放原文` / `播放译文` / `播放解释`) at the bottom-right of completed cards.
 - **Smart, Long-Scroll & Screenshot Translation / 智能截图、自适应长图与截图翻译**
   - Fullscreen, cursor window/sub-region auto-focus with zero-alpha pre-baked smooth dim overlay, **Content-Only (`仅正文`)** visual + UIA main-viewport extraction, and **Long-Scroll Stitching (`截取长图`)** with 2D trimmed multi-band consensus, ultrawide/sidebar masking, and calibrated sub-notch auto-scroll.
-  - **Screenshot Translation (`截图翻译`)**: Defaults to local **Windows WinRT OCR** (with 2× small-font upscaling & 2D visual-row layout reconstruction; pixels stay on-device) or optional **Multimodal Vision LLM** (main or independent Vision Profile) with one-click engine switch on failure.
+  - **Screenshot Translation & Text Extraction (`截图翻译` / `提取全文`)**: Defaults to local **Windows WinRT OCR** (with 2× small-font upscaling & 2D visual-row layout reconstruction; pixels stay on-device) or **macOS Vision OCR**, or optional **Multimodal Vision LLM** (main or independent Vision Profile) with one-click engine switch on failure. On Windows, hovering over **`仅正文`** exposes the **`提取全文`** sub-action to OCR the locked region straight into a copyable plain-text card without modifying the clipboard until you click Copy.
   - Copies to clipboard and saves timestamped `.png` files to the OS-native Pictures folder (or custom directory).
 - **Organized 7-Tab Settings UI / 7 标签分类设置页**
   - `常规` / `外观与布局` / `翻译服务` / `提示词与 Skill` / `离线朗读` / `截图与唤起` / `安全与诊断` — accessible WAI-ARIA tabs with live status indicators and overview cards.
@@ -46,7 +46,8 @@ A Windows global floating selection toolbar plugin for [Obsidian](https://obsidi
 | --- | --- | --- | --- |
 | Obsidian Plugin Host | `src/*.ts`, `styles.css` | TypeScript (zero runtime npm deps), `esbuild` | Settings UI, LLM SSE client, custom prompt/skill loader, Sherpa model downloader, NDJSON IPC bridge |
 | Native Windows Helper | `helper/*.cs` | C# 5.0 (`.NET Framework 4.8` `csc.exe`, zero external SDK) | Global low-level mouse/keyboard hooks, UI Automation, WinForms non-activating overlays, GDI+ screenshot/stitching, Sherpa-ONNX P/Invoke + WaveOut + `System.Speech` |
-| Automated Tests | `test/*.test.ts` | Node built-in `node:test` (`177` tests / `49` suites) | Policy, language detection, connection security, streaming watchdog, prompt anti-injection, skills, skins, capture paths, offline TTS & downloader, settings navigation |
+| Native macOS Helper | `helper-macos/*.swift`, `helper-macos/SherpaCAPI.h` | Swift 5 (`swiftc`, AppKit/AX/Carbon/Vision/AVFoundation) | Global event monitors & Option+Right-Click tap, Accessibility selection/replace, non-activating panels, interactive `screencapture` + Vision OCR, Sherpa-ONNX `dlopen` + `AVAudioEngine` / `AVSpeechSynthesizer` |
+| Automated Tests | `test/*.test.ts` | Node built-in `node:test` (`210` tests / `59` suites) | Policy, language detection, connection security, streaming watchdog, prompt anti-injection, skills, skins, capture paths, offline TTS & downloader, macOS staging, in-app overlay, settings navigation |
 
 ---
 

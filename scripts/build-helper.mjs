@@ -2,6 +2,11 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readdirSync } from "node:fs";
 import path from "node:path";
 
+if (process.platform === "darwin") {
+	await import("./build-helper-macos.mjs");
+	process.exit(0);
+}
+
 const projectRoot = process.cwd();
 const outDir = process.env.OUT_DIR || path.join(projectRoot, "dist");
 mkdirSync(outDir, { recursive: true });

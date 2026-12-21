@@ -284,7 +284,9 @@ namespace SelectionHelper
                 DisposeScreenshotSession();
                 _engine.InvalidateActiveToken();
                 _overlaySourceHwnd = IntPtr.Zero;
-                if (!string.Equals(tokenId, "preview", StringComparison.Ordinal))
+                if (!string.IsNullOrEmpty(tokenId) &&
+                    !string.Equals(tokenId, "preview", StringComparison.Ordinal) &&
+                    !tokenId.StartsWith("ocr-", StringComparison.Ordinal))
                 {
                     EmitCancelTranslation(tokenId, null);
                 }
@@ -1125,7 +1127,8 @@ namespace SelectionHelper
                 _overlaySourceHwnd,
                 ResolveObsidianContentRectSync,
                 ResolveObsidianSubRegionsSync,
-                directTranslateMode);
+                directTranslateMode,
+                _config.ToolbarHoverEnabled);
             _captureOverlay.SessionFinished += OnCaptureSessionFinished;
             _captureOverlay.Show();
             _captureOverlay.Activate();
@@ -1183,6 +1186,12 @@ namespace SelectionHelper
 
             HelperUtils.SafeDispose(snap);
 
+            if (res.Intent == CaptureIntent.ExtractText)
+            {
+                HandleScreenshotTextCapture(res);
+                return;
+            }
+
             Bitmap finalBmp = res.FinalBitmap;
             CaptureSaveOutcome saveOutcome;
             try
@@ -1211,6 +1220,59 @@ namespace SelectionHelper
                 finalReason);
 
             _focusMonitorTimer.Start();
+        }
+
+        private void HandleScreenshotTextCapture(CaptureSessionResult res)
+        {
+            string token = "ocr-" + Guid.NewGuid().ToString("N");
+            _card.BeginScreenshotPending(token, res.SelectionScreenRect, "本地 OCR 识别中…",
+                "local_ocr", false, extractText: true);
+            _focusMonitorTimer.Start();
+
+            Bitmap bmp = res.FinalBitmap;
+            bool protectedFrame = res.Reason == "protected-drm-black-frame";
+            if (bmp == null || protectedFrame)
+            {
+                HelperUtils.SafeDispose(bmp);
+                _card.ShowError(token, protectedFrame
+                    ? "无法识别受版权保护的画面。"
+                    : "截图图像为空，请重新选区。", true);
+                EmitDiagnostic("screenshot_extract_text", protectedFrame ? "protected-frame" : "empty-image",
+                    "", "none", "local_ocr", "readonly");
+                return;
+            }
+
+            string ocrLang = _config.ScreenshotOcrLanguage;
+            string primaryLang = _config.PrimaryTargetLanguage;
+            string secondaryLang = _config.SecondaryTargetLanguage;
+            Thread worker = new Thread(delegate()
+            {
+                WinRtOcrResult result;
+                using (bmp)
+                {
+                    result = WinRtOcrBridge.RecognizeBitmapSafe(bmp, ocrLang, primaryLang, secondaryLang);
+                }
+                _uiCtx.Post(delegate
+                {
+                    if (_shuttingDown || _card.IsDisposed || !_card.Visible || _card.ActiveTokenId != token) return;
+                    bool success = result.Ok && !string.IsNullOrWhiteSpace(result.Text);
+                    if (success)
+                    {
+                        _card.CompleteTranslation(token, result.Text, false);
+                    }
+                    else
+                    {
+                        _card.ShowError(token, string.IsNullOrEmpty(result.Error)
+                            ? "截图中未识别到文字。"
+                            : result.Error, true);
+                    }
+                    EmitDiagnostic("screenshot_extract_text", success ? "ok" : "ocr-failed",
+                        "", "none", "local_ocr", "readonly");
+                }, null);
+            });
+            worker.IsBackground = true;
+            worker.SetApartmentState(ApartmentState.MTA);
+            worker.Start();
         }
 
         private void HandleScreenshotTranslateCapture(CaptureSessionResult res, string blacklistedProc)
@@ -1593,7 +1655,9 @@ namespace SelectionHelper
             _engine.InvalidateActiveToken();
             _overlaySourceHwnd = IntPtr.Zero;
 
-            if (!string.IsNullOrEmpty(activeCardToken) && !string.Equals(activeCardToken, "preview", StringComparison.Ordinal))
+            if (!string.IsNullOrEmpty(activeCardToken) &&
+                !string.Equals(activeCardToken, "preview", StringComparison.Ordinal) &&
+                !activeCardToken.StartsWith("ocr-", StringComparison.Ordinal))
             {
                 EmitCancelTranslation(activeCardToken, reason);
             }

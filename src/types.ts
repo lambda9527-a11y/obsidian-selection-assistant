@@ -172,6 +172,8 @@ export interface SelfTestResult {
 	foregroundTerminal: boolean;
 	voiceCount: number;
 	locked: boolean;
+	accessibilityTrusted?: boolean;
+	screenCaptureTrusted?: boolean;
 }
 
 export interface ImageInput {
@@ -226,6 +228,8 @@ export type HelperEvent =
 			defaultPicturesDir?: string;
 			ocrAvailable?: boolean;
 			ocrLanguages?: string[];
+			accessibilityTrusted?: boolean;
+			screenCaptureTrusted?: boolean;
 	  }
 	| ({ type: "self_test_result" } & SelfTestResult)
 	| {
@@ -288,7 +292,7 @@ export type HelperEvent =
 	  }
 	| {
 			type: "open_settings";
-			tab?: "translation" | "screenshot";
+			tab?: "translation" | "screenshot" | "diagnostics";
 	  }
 	| {
 			type: "replace_obsidian";

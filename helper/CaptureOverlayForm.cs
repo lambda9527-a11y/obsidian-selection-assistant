@@ -11,7 +11,8 @@ namespace SelectionHelper
     internal enum CaptureIntent
     {
         Save,
-        Translate
+        Translate,
+        ExtractText
     }
 
     internal sealed class CaptureSessionResult
@@ -317,6 +318,7 @@ namespace SelectionHelper
         private readonly FrozenDesktopSnapshot _snap;
         private readonly bool _windowFocusEnabled;
         private readonly bool _directTranslateMode;
+        private readonly bool _toolbarHoverEnabled;
         private readonly ThemePalette _palette;
         private readonly uint _obsidianPid;
         private readonly IntPtr _restoreFocusHwnd;
@@ -349,6 +351,9 @@ namespace SelectionHelper
         private readonly PillButton _translateBtn;
         private readonly PillButton _confirmBtn;
         private readonly PillButton _cancelBtn;
+        private readonly HoverSubActionForm _extractHover;
+        private readonly System.Windows.Forms.Timer _extractHoverTimer;
+        private uint _outsideExtractHoverSince;
         private Font _barFont;
         private Font _barBoldFont;
         private Font _hudFont;
@@ -394,11 +399,13 @@ namespace SelectionHelper
             IntPtr restoreFocusHwnd,
             Func<IntPtr, Rectangle> obsidianContentResolver,
             Func<IntPtr, Rectangle, List<Rectangle>> obsidianRegionsResolver,
-            bool directTranslateMode = false)
+            bool directTranslateMode = false,
+            bool toolbarHoverEnabled = true)
         {
             _snap = snap;
             _windowFocusEnabled = windowFocusEnabled;
             _directTranslateMode = directTranslateMode;
+            _toolbarHoverEnabled = toolbarHoverEnabled;
             _palette = palette ?? ThemePalette.ForTheme(theme);
             _obsidianPid = obsidianPid;
             _restoreFocusHwnd = restoreFocusHwnd;
@@ -479,6 +486,36 @@ namespace SelectionHelper
             _confirmBar.Controls.Add(_confirmBtn);
             _confirmBar.Controls.Add(_cancelBtn);
             Controls.Add(_confirmBar);
+
+            _extractHover = new HoverSubActionForm(theme);
+            _extractHover.ApplyPalette(_palette, _palette.TextPrimary);
+            _extractHover.ConfigureAction("extract_text", "提取全文", true, false, false);
+            _extractHover.ActionClicked += delegate { ConfirmCapture(CaptureIntent.ExtractText); };
+
+            _extractHoverTimer = new System.Windows.Forms.Timer();
+            _extractHoverTimer.Tick += OnExtractHoverTick;
+            if (toolbarHoverEnabled)
+            {
+                _contentOnlyBtn.MouseEnter += delegate
+                {
+                    if (_extractHover.Visible) return;
+                    _extractHoverTimer.Interval = HoverSubActionForm.OpenDelayMs;
+                    _extractHoverTimer.Start();
+                };
+                _contentOnlyBtn.MouseLeave += delegate
+                {
+                    if (!_extractHover.Visible) _extractHoverTimer.Stop();
+                };
+                _contentOnlyBtn.Click += delegate { CloseExtractHover(); };
+                foreach (PillButton button in new[] { _scrollBtn, _translateBtn, _confirmBtn, _cancelBtn })
+                {
+                    button.MouseEnter += delegate { CloseExtractHover(); };
+                }
+            }
+            _confirmBar.VisibleChanged += delegate
+            {
+                if (!_confirmBar.Visible && !Disposing) CloseExtractHover();
+            };
 
             LayoutConfirmBar(dpi);
             UpdateConfirmBarColors();
@@ -761,8 +798,60 @@ namespace SelectionHelper
                 screenY = Math.Max(mon.Top + margin, Math.Min(mon.Bottom - barH - margin, _selectionRect.Bottom - barH - 12));
             }
 
-            _confirmBar.Location = new Point(screenX - _snap.VirtualBounds.X, screenY - _snap.VirtualBounds.Y);
+            Point nextLocation = new Point(screenX - _snap.VirtualBounds.X, screenY - _snap.VirtualBounds.Y);
+            if (_confirmBar.Location != nextLocation) CloseExtractHover();
+            _confirmBar.Location = nextLocation;
             _confirmBar.BringToFront();
+        }
+
+        private void OnExtractHoverTick(object sender, EventArgs e)
+        {
+            if (!_confirmBar.Visible || _completed)
+            {
+                CloseExtractHover();
+                return;
+            }
+
+            Rectangle host = _contentOnlyBtn.RectangleToScreen(_contentOnlyBtn.ClientRectangle);
+            if (!_extractHover.Visible)
+            {
+                _extractHoverTimer.Stop();
+                if (!host.Contains(Cursor.Position)) return;
+
+                float dpi = NativeMethods.GetMonitorDpiScaleAt(HelperUtils.RectCenter(host));
+                int pad = Math.Max(3, (int)Math.Round(5 * dpi));
+                int gap = Math.Max(3, (int)Math.Round(4 * dpi));
+                _extractHover.ApplyMetrics(host.Width, host.Height, pad, 9.5f, true);
+                Rectangle toolbar = _confirmBar.RectangleToScreen(_confirmBar.ClientRectangle);
+                _extractHover.ShowTopMostNoActivate(_extractHover.GetPopupLocation(host, toolbar, gap));
+                _outsideExtractHoverSince = 0;
+                _extractHoverTimer.Interval = HoverSubActionForm.WatchIntervalMs;
+                _extractHoverTimer.Start();
+                return;
+            }
+
+            if (HoverSubActionForm.ContainsPointer(host, _extractHover.Bounds, Cursor.Position))
+            {
+                _outsideExtractHoverSince = 0;
+                return;
+            }
+
+            uint now = unchecked((uint)Environment.TickCount);
+            if (_outsideExtractHoverSince == 0)
+            {
+                _outsideExtractHoverSince = now == 0 ? 1u : now;
+            }
+            else if (unchecked(now - _outsideExtractHoverSince) >= HoverSubActionForm.CloseDelayMs)
+            {
+                CloseExtractHover();
+            }
+        }
+
+        private void CloseExtractHover()
+        {
+            _extractHoverTimer.Stop();
+            _outsideExtractHoverSince = 0;
+            if (_extractHover.Visible) _extractHover.Hide();
         }
 
         private void UpdateConfirmBarColors()
@@ -777,6 +866,9 @@ namespace SelectionHelper
                 _contentOnlyBtn.Text = "仅正文";
                 _contentOnlyBtn.StyleColors(_palette.HoverBg, _palette.Border, _palette.TextPrimary, false);
             }
+            _contentOnlyBtn.SetHasHoverIndicator(
+                _toolbarHoverEnabled,
+                _contentOnlyEnabled ? _palette.AccentText : _palette.TextPrimary);
             _scrollBtn.StyleColors(_palette.HoverBg, _palette.Border, _palette.TextPrimary, false);
             if (_directTranslateMode)
             {
@@ -1217,25 +1309,15 @@ namespace SelectionHelper
 
         private void ConfirmStandardCapture()
         {
-            if (_completed) return;
-            Bitmap cropped = _snap.CropPhysicalRect(_selectionRect);
-            string reason = "ok";
-            if (cropped != null && CaptureEngine.IsLikelyProtectedBlackFrame(cropped))
-            {
-                reason = "protected-drm-black-frame";
-            }
-            CaptureSessionResult res = new CaptureSessionResult();
-            res.Cancelled = false;
-            res.Ok = cropped != null;
-            res.Intent = CaptureIntent.Save;
-            res.SelectionScreenRect = _selectionRect;
-            res.Mode = _contentOnlyEnabled ? "content_only" : "standard";
-            res.FinalBitmap = cropped;
-            res.Reason = cropped != null ? reason : "crop-failed";
-            CompleteSession(res);
+            ConfirmCapture(CaptureIntent.Save);
         }
 
         private void ConfirmTranslateCapture()
+        {
+            ConfirmCapture(CaptureIntent.Translate);
+        }
+
+        private void ConfirmCapture(CaptureIntent intent)
         {
             if (_completed) return;
             Bitmap cropped = _snap.CropPhysicalRect(_selectionRect);
@@ -1247,7 +1329,7 @@ namespace SelectionHelper
             CaptureSessionResult res = new CaptureSessionResult();
             res.Cancelled = false;
             res.Ok = cropped != null;
-            res.Intent = CaptureIntent.Translate;
+            res.Intent = intent;
             res.SelectionScreenRect = _selectionRect;
             res.Mode = _contentOnlyEnabled ? "content_only" : "standard";
             res.FinalBitmap = cropped;
@@ -1692,6 +1774,7 @@ namespace SelectionHelper
         {
             if (_completed) return;
             _completed = true;
+            CloseExtractHover();
             CleanupScrollResources();
             _hintTimer.Stop();
             // Hand foreground focus back to the original source window BEFORE Hide() while this overlay still owns OS foreground.
@@ -2079,6 +2162,8 @@ namespace SelectionHelper
                     _confirmBar.Region = null;
                     HelperUtils.SafeDispose(barRgn);
                 }
+                HelperUtils.SafeDispose(_extractHoverTimer);
+                HelperUtils.SafeDispose(_extractHover);
                 HelperUtils.SafeDispose(_hintTimer);
                 HelperUtils.SafeDispose(ref _crispPArgb);
                 HelperUtils.SafeDispose(ref _dimmedPArgb);

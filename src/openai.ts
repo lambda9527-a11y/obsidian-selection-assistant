@@ -52,7 +52,9 @@ function describeHttpErrorBody(status: number, raw: string, conn: Connection): s
 }
 
 export const VISION_UNSUPPORTED_MESSAGE =
-	"当前模型不支持图像输入（Vision），可改用本地 WinRT OCR 或在设置中配置支持视觉的模型。";
+	process.platform === "darwin"
+		? "当前模型不支持图像输入（Vision），可改用本地 macOS Vision OCR 或在设置中配置支持视觉的模型。"
+		: "当前模型不支持图像输入（Vision），可改用本地 WinRT OCR 或在设置中配置支持视觉的模型。";
 
 const MAX_CAPABILITY_CACHE_ENTRIES = 64;
 const unsupportedReasoningCache = new Map<string, true>();

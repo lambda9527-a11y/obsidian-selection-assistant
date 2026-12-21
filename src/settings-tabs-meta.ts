@@ -15,6 +15,10 @@ export interface SettingsTabMeta {
 
 export const DEFAULT_SETTINGS_TAB: SettingsTabId = "general";
 
+const IS_MAC = process.platform === "darwin";
+const OS_LABEL = IS_MAC ? "macOS" : "Windows";
+const ALT_MOD_LABEL = IS_MAC ? "Option" : "Alt";
+
 export const SETTINGS_TABS: ReadonlyArray<SettingsTabMeta> = [
 	{
 		id: "general",
@@ -39,12 +43,12 @@ export const SETTINGS_TABS: ReadonlyArray<SettingsTabMeta> = [
 	{
 		id: "tts",
 		label: "离线朗读",
-		description: "Windows 系统语音与 Sherpa-ONNX 纯 CPU 神经模型下载、音色、语速与缓存",
+		description: `${OS_LABEL} 系统语音与 Sherpa-ONNX 纯 CPU 神经模型下载、音色、语速与缓存`,
 	},
 	{
 		id: "screenshot",
 		label: "截图与唤起",
-		description: "默认保存目录、自动聚焦窗口、视频/无文本快捷键与 Alt+右键唤起",
+		description: `默认保存目录、自动聚焦窗口、视频/无文本快捷键与 ${ALT_MOD_LABEL}+右键唤起`,
 	},
 	{
 		id: "diagnostics",

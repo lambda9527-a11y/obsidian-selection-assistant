@@ -10,7 +10,25 @@ permissions:
   contents: write
 
 jobs:
+  build-macos-helper:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build:helper
+      - name: Upload macOS helper artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-helper
+          path: dist/selection-helper-darwin
+          if-no-files-found: error
+
   build-and-release:
+    needs: build-macos-helper
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,6 +40,11 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+      - name: Download macOS helper artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-helper
+          path: dist
       - name: Create GitHub Release
         shell: pwsh
         env:
@@ -33,5 +56,6 @@ jobs:
             dist/manifest.json `
             dist/styles.css `
             dist/selection-helper.exe `
+            dist/selection-helper-darwin `
             --title "Selection Assistant $env:TAG_NAME" `
             --generate-notes

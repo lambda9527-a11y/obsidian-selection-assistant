@@ -31,6 +31,11 @@ export const DEFAULT_BLACKLIST: string[] = [
 	"lockapp",
 	"logonui",
 	"consent",
+	"keychain access",
+	"passwords",
+	"securityagent",
+	"coreautha",
+	"loginwindow",
 ];
 
 export const DEFAULT_TERMINALS: string[] = [
@@ -56,6 +61,15 @@ export const DEFAULT_TERMINALS: string[] = [
 	"xshell",
 	"securecrt",
 	"kitty",
+	"terminal",
+	"iterm2",
+	"iterm",
+	"warp",
+	"ghostty",
+	"rio",
+	"cmux",
+	"zsh",
+	"fish",
 ];
 
 export const MIN_TOOLBAR_SCALE = 80;
@@ -291,7 +305,7 @@ export function normalizeProcessName(raw: string): string {
 	return raw
 		.trim()
 		.toLowerCase()
-		.replace(/\.exe$/i, "");
+		.replace(/\.(?:exe|app)$/i, "");
 }
 
 export function normalizeTtsEngine(raw: unknown): TtsEngineMode {

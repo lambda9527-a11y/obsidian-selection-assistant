@@ -726,6 +726,31 @@ namespace SelectionHelper
     /// </summary>
     internal sealed class HoverSubActionForm : NonActivatingOverlayForm
     {
+        public const int OpenDelayMs = 120;
+        public const int WatchIntervalMs = 40;
+        public const int CloseDelayMs = 120;
+
+        public Point GetPopupLocation(Rectangle host, Rectangle toolbar, int gap)
+        {
+            Screen screen = Screen.FromPoint(HelperUtils.RectCenter(host));
+            Rectangle wa = screen != null ? screen.WorkingArea : Screen.PrimaryScreen.WorkingArea;
+            int x = HelperUtils.Clamp(host.Left + (host.Width - Width) / 2, wa.Left + 6, wa.Right - Width - 6);
+            int above = Math.Min(host.Top, toolbar.Top) - Height - gap;
+            int below = Math.Max(host.Bottom, toolbar.Bottom) + gap;
+            int y = HelperUtils.Clamp(above >= wa.Top + 6 ? above : below, wa.Top + 6, wa.Bottom - Height - 6);
+            return new Point(x, y);
+        }
+
+        public static bool ContainsPointer(Rectangle host, Rectangle popup, Point cursor)
+        {
+            Rectangle a = Rectangle.Inflate(host, 2, 2);
+            Rectangle b = Rectangle.Inflate(popup, 2, 2);
+            Rectangle bridge = Rectangle.FromLTRB(
+                Math.Min(a.Left, b.Left), Math.Min(a.Bottom, b.Bottom),
+                Math.Max(a.Right, b.Right), Math.Max(a.Top, b.Top));
+            return a.Contains(cursor) || b.Contains(cursor) || bridge.Contains(cursor);
+        }
+
         private readonly PillButton _actionBtn;
         private Font _uiFont;
         private ThemePalette _palette;
@@ -1100,11 +1125,11 @@ namespace SelectionHelper
             _hoverPopup.ActionClicked += HandleHoverActionClicked;
 
             _hoverOpenTimer = new System.Windows.Forms.Timer();
-            _hoverOpenTimer.Interval = 120;
+            _hoverOpenTimer.Interval = HoverSubActionForm.OpenDelayMs;
             _hoverOpenTimer.Tick += OnHoverOpenTimerTick;
 
             _hoverWatchTimer = new System.Windows.Forms.Timer();
-            _hoverWatchTimer.Interval = 40;
+            _hoverWatchTimer.Interval = HoverSubActionForm.WatchIntervalMs;
             _hoverWatchTimer.Tick += OnHoverWatchTimerTick;
 
             _copyFeedbackTimer = new System.Windows.Forms.Timer();
@@ -1317,7 +1342,7 @@ namespace SelectionHelper
             CancelPendingHoverOpen();
             if (!hasSub) return;
             _pendingHoverHostId = buttonId;
-            _hoverOpenTimer.Interval = 120;
+            _hoverOpenTimer.Interval = HoverSubActionForm.OpenDelayMs;
             _hoverOpenTimer.Start();
         }
 
@@ -1352,22 +1377,9 @@ namespace SelectionHelper
         private Point ComputeHoverPopupLocation(PillButton hostBtn)
         {
             Rectangle hostScreen = hostBtn.RectangleToScreen(hostBtn.ClientRectangle);
-            Point hostCenter = HelperUtils.RectCenter(hostScreen);
-            Screen screen = Screen.FromPoint(hostCenter);
-            Rectangle wa = screen != null ? screen.WorkingArea : Screen.PrimaryScreen.WorkingArea;
-            float s = GetDpiScaleForPoint(hostCenter) * (_toolbarScale / 100f);
+            float s = GetDpiScaleForPoint(HelperUtils.RectCenter(hostScreen)) * (_toolbarScale / 100f);
             int gap = Math.Max(3, (int)Math.Round(4 * s));
-            int hoverW = _hoverPopup.Width;
-            int hoverH = _hoverPopup.Height;
-
-            int x = HelperUtils.Clamp(hostScreen.Left + (hostScreen.Width - hoverW) / 2, wa.Left + 6, wa.Right - hoverW - 6);
-            int pillTop = Math.Min(hostScreen.Top, Bounds.Top);
-            int pillBottom = Math.Max(hostScreen.Bottom, Bounds.Bottom);
-            int yAbove = pillTop - hoverH - gap;
-            int yBelow = pillBottom + gap;
-            int y = yAbove >= wa.Top + 6 ? yAbove : yBelow;
-            y = HelperUtils.Clamp(y, wa.Top + 6, wa.Bottom - hoverH - 6);
-            return new Point(x, y);
+            return _hoverPopup.GetPopupLocation(hostScreen, Bounds, gap);
         }
 
         private void ShowHoverPopupForHost(string hostId, string subActionId)
@@ -1404,20 +1416,8 @@ namespace SelectionHelper
                 return;
             }
 
-            Point cursor = Cursor.Position;
-            Rectangle rBtn = hostBtn.RectangleToScreen(hostBtn.ClientRectangle);
-            Rectangle rPopup = _hoverPopup.Bounds;
-            Rectangle rBtnPad = Rectangle.Inflate(rBtn, 2, 2);
-            Rectangle rPopupPad = Rectangle.Inflate(rPopup, 2, 2);
-
-            int bridgeLeft = Math.Min(rBtnPad.Left, rPopupPad.Left);
-            int bridgeRight = Math.Max(rBtnPad.Right, rPopupPad.Right);
-            int bridgeTop = Math.Min(rBtnPad.Bottom, rPopupPad.Bottom);
-            int bridgeBottom = Math.Max(rBtnPad.Top, rPopupPad.Top);
-            Rectangle rBridge = Rectangle.FromLTRB(bridgeLeft, bridgeTop, bridgeRight, bridgeBottom);
-
-            bool insideUnion = rBtnPad.Contains(cursor) || rPopupPad.Contains(cursor) || rBridge.Contains(cursor);
-            if (insideUnion)
+            Rectangle host = hostBtn.RectangleToScreen(hostBtn.ClientRectangle);
+            if (HoverSubActionForm.ContainsPointer(host, _hoverPopup.Bounds, Cursor.Position))
             {
                 _outsideHoverSinceTick = 0;
                 return;
@@ -1429,7 +1429,7 @@ namespace SelectionHelper
                 _outsideHoverSinceTick = now == 0 ? 1u : now;
                 return;
             }
-            if (unchecked(now - _outsideHoverSinceTick) >= 120u)
+            if (unchecked(now - _outsideHoverSinceTick) >= HoverSubActionForm.CloseDelayMs)
             {
                 CloseHoverPopup(false);
             }
@@ -3449,7 +3449,9 @@ namespace SelectionHelper
                 {
                     try
                     {
-                        _outputBox.Rtf = BuildMarkdownRtf(text, false, null);
+                        _outputBox.Rtf = _mode == "extract_text"
+                            ? BuildPlainRtf(text)
+                            : BuildMarkdownRtf(text, false, null);
                     }
                     catch
                     {
@@ -3527,7 +3529,8 @@ namespace SelectionHelper
             string statusText,
             string engine,
             bool allowEngineSwitch,
-            bool preserveDraggedPos = false)
+            bool preserveDraggedPos = false,
+            bool extractText = false)
         {
             CloseSpeakMenu();
             _cardDragging = false;
@@ -3542,7 +3545,7 @@ namespace SelectionHelper
                 _cardUserMoved = false;
             }
             _tokenId = nextToken;
-            _mode = "translate";
+            _mode = extractText ? "extract_text" : "translate";
             _isScreenshot = true;
             _screenshotEngine = string.IsNullOrEmpty(engine) ? "local_ocr" : engine;
             _allowEngineSwitch = allowEngineSwitch;
@@ -3565,11 +3568,11 @@ namespace SelectionHelper
             _ttsLoadingTimer.Stop();
             _langPickerPanel.Visible = false;
 
-            _sourceLabel.Text = "🖼 截图翻译 →";
-            _targetBtn.Visible = true;
+            _sourceLabel.Text = extractText ? "提取全文" : "🖼 截图翻译 →";
+            _targetBtn.Visible = !extractText;
             _targetBtn.Enabled = false;
             _targetBtn.Text = "识别中…";
-            _speakMenu.SetResultNoun("译文");
+            _speakMenu.SetResultNoun(extractText ? "原文" : "译文");
             _speakMenu.SetSourceAvailable(false);
 
             _statusIsError = false;

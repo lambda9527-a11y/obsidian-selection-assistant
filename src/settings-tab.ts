@@ -1,4 +1,11 @@
 import { App, DropdownComponent, Notice, PluginSettingTab, SecretComponent, Setting, SliderComponent, TextComponent, ToggleComponent } from "obsidian";
+const IS_MAC = process.platform === "darwin";
+const OS_LABEL = IS_MAC ? "macOS" : "Windows";
+const ALT_MOD_LABEL = IS_MAC ? "Option" : "Alt";
+const LOCAL_OCR_LABEL = IS_MAC ? "macOS Vision 本地 OCR" : "Windows 本地 OCR";
+const NATIVE_SEL_DESC = IS_MAC
+	? "优先使用 macOS Accessibility 原生取词（不碰剪贴板，支持 Chrome 与终端 AX）；必要时执行剪贴板快照保护式复制并立即还原（标记 TransientType；终端保持只读，严格排除密码框）。"
+	: "优先使用 UI Automation 与 Win32 原生取词（不碰剪贴板）。仅对不暴露文本树的应用，在您点击「翻译 / 朗读」后执行剪贴板快照保护式复制并立即还原（严格排除终端与密码框，不写入 Win+V 历史）。";
 import { DEFAULT_SCREENSHOT_HOTKEY, parseHotkeySpec, parseOptionalHotkeySpec } from "./capture-paths.ts";
 import { ANTHROPIC_ENDPOINT, DEFAULT_CLAUDE_MODEL, DEFAULT_OPENAI_ENDPOINT, DEFAULT_OPENAI_MODEL, type Connection } from "./connection.ts";
 import type { HelperStatusSnapshot } from "./helper-bridge.ts";
@@ -616,7 +623,7 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 		}
 
 		if (st.state === "starting") {
-			applyStatus("is-busy", "Helper 启动中…", "diagnostics", "正在启动 Windows 划词助手进程，点击查看诊断");
+			applyStatus("is-busy", "Helper 启动中…", "diagnostics", `正在启动 ${OS_LABEL} 划词助手进程，点击查看诊断`);
 			return;
 		}
 
@@ -677,15 +684,17 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 		this.addHelperToggle(
 			panel,
 			"启用全局划词助手",
-			"开启后，在 Windows 绝大部分应用内划词/双击选中文本弹出可拖拽的「翻译 / 复制 / 截图 / 解释 / 朗读 / 总结 / 提示词优化」浮栏，也可在视频/无文本画面用快捷键或 Alt+右键呼出截图浮栏。",
+			`开启后，在 ${OS_LABEL} 绝大部分应用内划词/双击选中文本弹出可拖拽的「翻译 / 复制 / 截图 / 解释 / 朗读 / 总结 / 提示词优化」浮栏，也可在视频/无文本画面用快捷键或 ${ALT_MOD_LABEL}+右键呼出截图浮栏。`,
 			"enabled",
 		);
 		this.addHelperToggle(panel, "划词拖选触发", "按住鼠标左键拖动选中文本后弹出工具栏。", "dragEnabled");
 		this.addHelperToggle(panel, "双击选中触发", "双击选中单词/词组后弹出工具栏（自动兼容三击选段）。", "dblClickEnabled");
 		this.addHelperToggle(
 			panel,
-			"非 UIA 应用兼容模式（微信 / Telegram / PDF 等）",
-			"优先使用 UI Automation 与 Win32 原生取词（不碰剪贴板）。仅对不暴露文本树的应用，在您点击「翻译 / 朗读」后执行剪贴板快照保护式复制并立即还原（严格排除终端与密码框，不写入 Win+V 历史）。",
+			IS_MAC
+				? "非无障碍应用兼容模式（微信 / Telegram / PDF 等）"
+				: "非 UIA 应用兼容模式（微信 / Telegram / PDF 等）",
+			NATIVE_SEL_DESC,
 			"compatFallbackEnabled",
 		);
 
@@ -726,7 +735,7 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 			const modelName = cat?.name ?? custom?.name ?? (s.ttsSherpaModelId || "未选择模型");
 			ttsSummary = `Sherpa-ONNX · ${modelName}`;
 		} else {
-			ttsSummary = `Windows 系统离线语音 · ${st.voices.length} 个人声`;
+			ttsSummary = `${OS_LABEL} 系统离线语音 · ${st.voices.length} 个人声`;
 		}
 
 		const diagWarn = this.isHelperUnhealthy(st);
@@ -929,8 +938,8 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 		);
 		this.addHelperToggle(
 			containerEl,
-			"Alt + 鼠标右键在视频/任意画面唤起截图浮栏",
-			"按住 Alt 并在视频或任意位置点击鼠标右键，拦截原生右键菜单并在光标旁呼出精简截图浮栏（不触发暂停或全屏）。",
+			`${ALT_MOD_LABEL} + 鼠标右键在视频/任意画面唤起截图浮栏`,
+			`按住 ${ALT_MOD_LABEL} 并在视频或任意位置点击鼠标右键，拦截原生右键菜单并在光标旁呼出精简截图浮栏（不触发暂停或全屏）。`,
 			"altRightClickToolbarEnabled",
 		);
 
@@ -941,7 +950,7 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 			.setDesc("本地 OCR 速度极快且图像像素不出本机；多模态视觉模型对数学公式、代码块、复杂排版与混合语种更强。")
 			.addDropdown((d) =>
 				d
-					.addOption("local_ocr", "Windows 本地 OCR（推荐，像素不出本机）")
+					.addOption("local_ocr", `${LOCAL_OCR_LABEL}（推荐，像素不出本机）`)
 					.addOption("vision_llm", "多模态视觉大模型（公式/代码/多语种更强）")
 					.setValue(s.screenshotTranslateEngine)
 					.onChange(async (val) => {
@@ -1082,16 +1091,18 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 		let desc: string;
 		let warn = false;
 		if (st.ocrAvailable && langs.length > 0) {
-			desc = `已检测到 ${langs.length} 个 Windows 本地 OCR 语言包（${langs.join("、")}）。选「自动」时优先匹配主/副目标语种。`;
+			desc = `已检测到 ${langs.length} 个 ${LOCAL_OCR_LABEL} 语言包（${langs.join("、")}）。选「自动」时优先匹配主/副目标语种。`;
 		} else if (st.state !== "running") {
-			desc = "Helper 当前未运行，启动后将自动检测系统已安装的 Windows OCR 语言包。";
+			desc = `Helper 当前未运行，启动后将自动检测系统已安装的 ${LOCAL_OCR_LABEL} 语言包。`;
 		} else {
-			desc = "未检测到可用的 Windows 本地 OCR 语言包。请在 Windows「设置 → 时间和语言 → 语言」中安装语言包，或切换为多模态视觉大模型。";
+			desc = IS_MAC
+				? "未检测到可用的 macOS Vision 本地 OCR 语言，请确认系统版本支持或切换为多模态视觉大模型。"
+				: "未检测到可用的 Windows 本地 OCR 语言包。请在 Windows「设置 → 时间和语言 → 语言」中安装语言包，或切换为多模态视觉大模型。";
 			warn = true;
 		}
 
 		const ocrSetting = new Setting(wrap)
-			.setName("Windows OCR 语言包")
+			.setName(IS_MAC ? "macOS Vision OCR 语言" : "Windows OCR 语言包")
 			.setDesc(desc)
 			.addDropdown((d) => {
 				d.addOption("auto", "自动（跟随主/副目标语种）");
@@ -1766,10 +1777,10 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 		const voices = this.plugin.getHelperStatus().voices;
 		new Setting(containerEl)
 			.setName("朗读引擎（100% 本地纯 CPU 离线）")
-			.setDesc("可选 Windows 系统离线语音（免下载）或 Sherpa-ONNX 离线神经模型（点击下方模型列表即可下载，无需手动部署服务）。")
+			.setDesc(`可选 ${OS_LABEL} 系统离线语音（免下载）或 Sherpa-ONNX 离线神经模型（点击下方模型列表即可下载，无需手动部署服务）。`)
 			.addDropdown((d) => {
 				this.ttsEngineDropdown = d;
-				d.addOption("system", "Windows 系统离线语音（免下载兜底）");
+				d.addOption("system", `${OS_LABEL} 系统离线语音（免下载兜底）`);
 				d.addOption("sherpa", "Sherpa-ONNX 本地纯 CPU 神经模型");
 				d.setValue(s.ttsEngine).onChange(async (val) => {
 					s.ttsEngine = normalizeTtsEngine(val);
@@ -1992,7 +2003,11 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 
 		let ta!: HTMLTextAreaElement;
 		const blSetting = new Setting(containerEl)
-			.setName("禁用应用进程黑名单（每行一个进程名，不含 .exe）")
+			.setName(
+				IS_MAC
+					? "禁用应用进程黑名单（每行一个进程名，不含 .app / .exe）"
+					: "禁用应用进程黑名单（每行一个进程名，不含 .exe）",
+			)
 			.setDesc("黑名单应用与密码框会严格拒绝弹栏与取词。终端软件默认禁止注入 Ctrl+C/Ctrl+V。")
 			.addButton((btn) =>
 				btn.setButtonText("恢复默认").onClick(async () => {
@@ -2181,9 +2196,9 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 					: "待命（首次点击朗读时自动加载，空闲 5 分钟自动释放）";
 				return `当前生效：${resolved.payload.modelName} · ${memText}`;
 			}
-			return `当前未满足运行条件（${resolved.reason}），朗读将自动回退到 Windows 系统语音。`;
+			return `当前未满足运行条件（${resolved.reason}），朗读将自动回退到 ${OS_LABEL} 系统语音。`;
 		}
-		return "当前使用 Windows 系统离线语音；在下方任意模型点「下载并启用」即可一键切到离线神经人声。";
+		return `当前使用 ${OS_LABEL} 系统离线语音；在下方任意模型点「下载并启用」即可一键切到离线神经人声。`;
 	}
 
 	private updateOfflineTtsStatusSubText(): void {
@@ -3300,12 +3315,26 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 		addRow("Helper 状态", helperText, st.state === "running" && st.mouseHookActive ? "ok" : "warn");
 		addRow("绑定翻译目的地", modelSummary, connRes.ok ? "ok" : "warn");
 		addRow(
-			"Windows 本地 OCR",
+			LOCAL_OCR_LABEL,
 			st.ocrAvailable
 				? `可用（${st.ocrLanguages.length} 个语言包：${st.ocrLanguages.join(", ")}）`
 				: "未检测到语言包",
 			st.ocrAvailable ? "ok" : "warn",
 		);
+		if (IS_MAC) {
+			addRow(
+				"macOS 跨应用辅助功能 (AX)",
+				st.accessibilityTrusted
+					? "已授权（全系统跨应用划词与替换已就绪）"
+					: "未授权（Obsidian 内划词、全局热键、朗读与截图 OCR 已就绪；跨外部应用取词需在「系统设置 → 隐私与安全性 → 辅助功能」中启用 Obsidian，若列表中显示 selection-helper-darwin 也请一并开启）",
+				st.accessibilityTrusted ? "ok" : "warn",
+			);
+			addRow(
+				"macOS 屏幕录制权限",
+				st.screenCaptureTrusted ? "已授权" : "按需使用系统交互式截屏",
+				st.screenCaptureTrusted ? "ok" : undefined,
+			);
+		}
 		addRow("本地 TTS 人声数", `${st.voices.length} 个（系统离线）`, st.voices.length > 0 ? "ok" : "warn");
 		const sherpaRes = this.plugin.getActiveSherpaResolution();
 		let sherpaText = "未启用（使用系统语音）";
@@ -3337,8 +3366,18 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 				: "尚无划词记录",
 		);
 
-		new Setting(root)
-			.setName("诊断操作")
+		const diagOps = new Setting(root).setName("诊断操作");
+		if (IS_MAC && !st.accessibilityTrusted) {
+			diagOps.addButton((b) =>
+				b
+					.setButtonText("请求跨应用辅助功能权限")
+					.setCta()
+					.onClick(() => {
+						this.plugin.requestHelperAccessibility();
+					}),
+			);
+		}
+		diagOps
 			.addButton((b) =>
 				b.setButtonText("运行自检").onClick(() => {
 					this.plugin.runHelperSelfTest();

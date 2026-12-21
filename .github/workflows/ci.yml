@@ -36,3 +36,19 @@ jobs:
           $out = & .\dist\selection-helper.exe --check
           Write-Host $out
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  build-macos-helper:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run build:helper
+      - name: Smoke-test macOS helper executable
+        run: |
+          out="$(./dist/selection-helper-darwin --check)"
+          echo "$out"

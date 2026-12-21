@@ -5,6 +5,7 @@ node_modules/
 dist/
 main.js
 data.json
+selection-helper-darwin
 *.exe
 *.dll
 *.pdb

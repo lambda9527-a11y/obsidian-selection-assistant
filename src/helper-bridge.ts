@@ -2,6 +2,8 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { FileSystemAdapter, type App } from "obsidian";
+import { resolveMacCacheHelperPath, stageMacHelperBinary } from "./mac-helper-stage.ts";
+export { resolveMacCacheHelperPath, stageMacHelperBinary };
 import {
 	DEFAULT_SCREENSHOT_HOTKEY,
 	normalizeOptionalHotkeyString,
@@ -51,6 +53,8 @@ export interface HelperStatusSnapshot {
 	lastError: string;
 	exePath: string;
 	lastSelfTest: SelfTestResult | null;
+	accessibilityTrusted: boolean;
+	screenCaptureTrusted: boolean;
 	sherpaStatus: SherpaRuntimeStatus;
 }
 
@@ -157,6 +161,8 @@ export class HelperBridge {
 		lastError: "",
 		exePath: "",
 		lastSelfTest: null,
+		accessibilityTrusted: process.platform === "win32",
+		screenCaptureTrusted: process.platform === "win32",
 		sherpaStatus: {
 			ready: false,
 			loaded: false,
@@ -189,7 +195,15 @@ export class HelperBridge {
 	private resolveHelperPath(): string {
 		const adapter = this.app.vault.adapter;
 		if (!(adapter instanceof FileSystemAdapter)) return "";
-		return path.join(adapter.getBasePath(), this.app.vault.configDir, "plugins", this.pluginId, "selection-helper.exe");
+		const binaryName = process.platform === "darwin" ? "selection-helper-darwin" : "selection-helper.exe";
+		return path.join(adapter.getBasePath(), this.app.vault.configDir, "plugins", this.pluginId, binaryName);
+	}
+
+	private resolveSpawnableHelperPath(sourcePath: string): string {
+		if (process.platform === "darwin") {
+			return stageMacHelperBinary(sourcePath);
+		}
+		return sourcePath;
 	}
 
 	start(settings: SelectionAssistantSettings, theme: "dark" | "light"): void {
@@ -198,10 +212,10 @@ export class HelperBridge {
 		this.intentionalStop = false;
 		this.clearRestartTimer();
 
-		if (process.platform !== "win32") {
+		if (process.platform !== "win32" && process.platform !== "darwin") {
 			this.updateStatus({
 				state: "error",
-				lastError: "全局划词助手目前仅支持 Windows 桌面版 Obsidian。",
+				lastError: "全局划词助手目前仅支持 Windows 与 macOS 桌面版 Obsidian。",
 			});
 			return;
 		}
@@ -211,13 +225,24 @@ export class HelperBridge {
 			return;
 		}
 
-		const exePath = this.resolveHelperPath();
-		this.status.exePath = exePath;
-		if (!exePath || !existsSync(exePath)) {
-			this.markInactive("error", `找不到原生划词助手文件：${exePath || "(unknown)"}`);
+		const sourceExePath = this.resolveHelperPath();
+		this.status.exePath = sourceExePath;
+		if (!sourceExePath || !existsSync(sourceExePath)) {
+			this.markInactive("error", `找不到原生划词助手文件：${sourceExePath || "(unknown)"}`);
 			this.callbacks.onDiagnostic("error", "helper-binary-missing");
 			return;
 		}
+
+		let exePath: string;
+		try {
+			exePath = this.resolveSpawnableHelperPath(sourceExePath);
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			this.updateStatus({ state: "error", lastError: `暂存 macOS helper 至本地缓存失败：${msg}` });
+			this.callbacks.onDiagnostic("error", "helper-stage-failed");
+			return;
+		}
+		this.status.exePath = exePath;
 
 		this.parser.reset();
 		this.updateStatus({ state: "starting", lastError: "", pid: null });
@@ -365,6 +390,14 @@ export class HelperBridge {
 		return this.send({ type: "self_test" });
 	}
 
+	requestAccessibility(): boolean {
+		return this.send({ type: "request_accessibility" });
+	}
+
+	notifyObsidianGesture(trigger: "drag" | "dblclick", x: number, y: number): boolean {
+		return this.send({ type: "obsidian_gesture", trigger, x: Math.round(x), y: Math.round(y) });
+	}
+
 	unloadSherpa(): boolean {
 		return this.send({ type: "unload_sherpa" });
 	}
@@ -395,6 +428,14 @@ export class HelperBridge {
 					ocrAvailable: Boolean(ev.ocrAvailable),
 					ocrLanguages,
 					defaultPicturesDir: resolvedPics,
+					accessibilityTrusted:
+						typeof ev.accessibilityTrusted === "boolean"
+							? ev.accessibilityTrusted
+							: process.platform === "win32",
+					screenCaptureTrusted:
+						typeof ev.screenCaptureTrusted === "boolean"
+							? ev.screenCaptureTrusted
+							: process.platform === "win32",
 					lastError: "",
 				});
 				if (this.latestSettings) {
@@ -403,7 +444,15 @@ export class HelperBridge {
 				break;
 			}
 			case "self_test_result":
-				this.updateStatus({ lastSelfTest: ev });
+				this.updateStatus({
+					lastSelfTest: ev,
+					...(typeof ev.accessibilityTrusted === "boolean"
+						? { accessibilityTrusted: ev.accessibilityTrusted }
+						: {}),
+					...(typeof ev.screenCaptureTrusted === "boolean"
+						? { screenCaptureTrusted: ev.screenCaptureTrusted }
+						: {}),
+				});
 				break;
 			case "sherpa_status":
 				this.updateStatus({

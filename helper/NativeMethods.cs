@@ -19,7 +19,13 @@ namespace SelectionHelper
         public const int WM_MOUSEWHEEL = 0x020A;
         public const int WM_MOUSEHWHEEL = 0x020E;
         public const int WM_KEYDOWN = 0x0100;
+        public const int WM_KEYUP = 0x0101;
         public const int WM_SYSKEYDOWN = 0x0104;
+        public const int WM_SYSKEYUP = 0x0105;
+
+        public const uint LLKHF_LOWER_IL_INJECTED = 0x00000002;
+        public const uint LLKHF_INJECTED = 0x00000010;
+        public const uint LLKHF_UP = 0x00000080;
 
         public const int WM_MOUSEACTIVATE = 0x0021;
         public const int MA_NOACTIVATE = 3;
@@ -50,10 +56,12 @@ namespace SelectionHelper
         public const int WS_EX_NOACTIVATE = 0x08000000;
 
         public const uint SWP_NOSIZE = 0x0001;
+        public const uint SWP_NOMOVE = 0x0002;
         public const uint SWP_NOACTIVATE = 0x0010;
         public const uint SWP_SHOWWINDOW = 0x0040;
         public const int SW_RESTORE = 9;
         public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        public static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
 
         public const int SM_CXDOUBLECLK = 36;
         public const int SM_CYDOUBLECLK = 37;
@@ -71,9 +79,25 @@ namespace SelectionHelper
         public const int VK_SHIFT = 0x10;
         public const int VK_CONTROL = 0x11;
         public const int VK_MENU = 0x12;
+        public const int VK_CAPITAL = 0x14;
         public const int VK_ESCAPE = 0x1B;
+        public const int VK_0 = 0x30;
         public const int VK_LWIN = 0x5B;
         public const int VK_RWIN = 0x5C;
+        public const int VK_NUMPAD0 = 0x60;
+        public const int VK_ADD = 0x6B;
+        public const int VK_SUBTRACT = 0x6D;
+        public const int VK_NUMLOCK = 0x90;
+        public const int VK_SCROLL = 0x91;
+        public const int VK_LSHIFT = 0xA0;
+        public const int VK_RSHIFT = 0xA1;
+        public const int VK_LCONTROL = 0xA2;
+        public const int VK_RCONTROL = 0xA3;
+        public const int VK_LMENU = 0xA4;
+        public const int VK_RMENU = 0xA5;
+        public const int VK_OEM_PLUS = 0xBB;
+        public const int VK_OEM_MINUS = 0xBD;
+        public const ushort VK_A = 0x41;
         public const ushort VK_C = 0x43;
         public const ushort VK_V = 0x56;
 
@@ -400,6 +424,10 @@ namespace SelectionHelper
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         public static extern uint RegisterClipboardFormat(string lpszFormat);
 
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool IsClipboardFormatAvailable(uint format);
+
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern IntPtr GlobalAlloc(uint uFlags, UIntPtr dwBytes);
 
@@ -479,6 +507,21 @@ namespace SelectionHelper
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool IsWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, [MarshalAs(UnmanagedType.Bool)] bool fAttach);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool BringWindowToTop(IntPtr hWnd);
+
+        [DllImport("kernel32.dll")]
+        public static extern uint GetCurrentThreadId();
 
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -735,10 +778,85 @@ namespace SelectionHelper
             inputs[0].type = INPUT_KEYBOARD;
             inputs[0].U.ki.wVk = 0xE8;
             inputs[0].U.ki.dwFlags = 0;
+            inputs[0].U.ki.dwExtraInfo = HelperSyntheticExtraInfo;
             inputs[1].type = INPUT_KEYBOARD;
             inputs[1].U.ki.wVk = 0xE8;
             inputs[1].U.ki.dwFlags = KEYEVENTF_KEYUP;
+            inputs[1].U.ki.dwExtraInfo = HelperSyntheticExtraInfo;
             SendInput(2, inputs, Marshal.SizeOf(typeof(INPUT)));
+        }
+
+        public static void FocusWindowRobust(IntPtr targetHwnd, bool? topmost)
+        {
+            if (targetHwnd == IntPtr.Zero || !IsWindow(targetHwnd)) return;
+
+            if (IsIconic(targetHwnd))
+            {
+                ShowWindow(targetHwnd, SW_RESTORE);
+            }
+
+            if (topmost.HasValue)
+            {
+                if (topmost.Value)
+                {
+                    SetWindowPos(
+                        targetHwnd,
+                        HWND_TOPMOST,
+                        0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+                else
+                {
+                    // Lift targetHwnd cleanly above the current foreground window without leaving
+                    // WS_EX_TOPMOST set: TOPMOST -> NOTOPMOST places it at #1 of the normal Z-order
+                    // band so any other window clicked afterward covers it normally.
+                    SetWindowPos(
+                        targetHwnd,
+                        HWND_TOPMOST,
+                        0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    SetWindowPos(
+                        targetHwnd,
+                        HWND_NOTOPMOST,
+                        0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+            }
+
+            IntPtr fgHwnd = GetForegroundWindow();
+            uint dummyPid;
+            uint fgThread = fgHwnd != IntPtr.Zero ? GetWindowThreadProcessId(fgHwnd, out dummyPid) : 0;
+            uint targetThread = GetWindowThreadProcessId(targetHwnd, out dummyPid);
+            uint curThread = GetCurrentThreadId();
+
+            bool attachedFg = false;
+            bool attachedTarget = false;
+            try
+            {
+                if (fgThread != 0 && fgThread != curThread)
+                {
+                    attachedFg = AttachThreadInput(curThread, fgThread, true);
+                }
+                if (targetThread != 0 && targetThread != curThread && targetThread != fgThread)
+                {
+                    attachedTarget = AttachThreadInput(curThread, targetThread, true);
+                }
+
+                SuppressAltMenuActivation();
+                BringWindowToTop(targetHwnd);
+                SetForegroundWindow(targetHwnd);
+            }
+            finally
+            {
+                if (attachedTarget)
+                {
+                    AttachThreadInput(curThread, targetThread, false);
+                }
+                if (attachedFg)
+                {
+                    AttachThreadInput(curThread, fgThread, false);
+                }
+            }
         }
 
         public static void FlushCompositorFrame()
@@ -923,25 +1041,84 @@ namespace SelectionHelper
             return (GetAsyncKeyState(vk) & 0x8000) != 0;
         }
 
+        public static bool IsPhysicalCtrlDown()
+        {
+            return IsKeyDown(VK_LCONTROL) || IsKeyDown(VK_RCONTROL);
+        }
+
+        public static bool IsPhysicalAltDown()
+        {
+            return IsKeyDown(VK_LMENU) || IsKeyDown(VK_RMENU);
+        }
+
+        public static bool IsPhysicalShiftDown()
+        {
+            return IsKeyDown(VK_LSHIFT) || IsKeyDown(VK_RSHIFT);
+        }
+
+        public static bool IsPhysicalWinDown()
+        {
+            return IsKeyDown(VK_LWIN) || IsKeyDown(VK_RWIN);
+        }
+
+        public static bool IsModifierVk(uint vk)
+        {
+            switch (vk)
+            {
+                case VK_SHIFT:
+                case VK_LSHIFT:
+                case VK_RSHIFT:
+                case VK_CONTROL:
+                case VK_LCONTROL:
+                case VK_RCONTROL:
+                case VK_MENU:
+                case VK_LMENU:
+                case VK_RMENU:
+                case VK_LWIN:
+                case VK_RWIN:
+                case VK_CAPITAL:
+                case VK_NUMLOCK:
+                case VK_SCROLL:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        public static bool IsIgnorableNonTypingVk(uint vk)
+        {
+            if (IsModifierVk(vk)) return true;
+            if (vk == 0 || vk == 0xFF || vk == 0xE5 || vk == 0x13 || vk == 0x2C) return true;
+            if (vk >= 0x15 && vk <= 0x1A) return true; // IME mode keys
+            if (vk >= 0xAD && vk <= 0xB3) return true; // Volume / media keys
+            return false;
+        }
+
+        public static readonly IntPtr HelperSyntheticExtraInfo = new IntPtr(0x5341484B);
+
         public static void SendCtrlShortcut(ushort vkKey)
         {
             // Release any held modifiers briefly? Better: wait for physical modifiers to be up before calling.
             INPUT[] inputs = new INPUT[4];
             inputs[0].type = INPUT_KEYBOARD;
-            inputs[0].U.ki.wVk = VK_CONTROL;
+            inputs[0].U.ki.wVk = VK_LCONTROL;
             inputs[0].U.ki.dwFlags = 0;
+            inputs[0].U.ki.dwExtraInfo = HelperSyntheticExtraInfo;
 
             inputs[1].type = INPUT_KEYBOARD;
             inputs[1].U.ki.wVk = vkKey;
             inputs[1].U.ki.dwFlags = 0;
+            inputs[1].U.ki.dwExtraInfo = HelperSyntheticExtraInfo;
 
             inputs[2].type = INPUT_KEYBOARD;
             inputs[2].U.ki.wVk = vkKey;
             inputs[2].U.ki.dwFlags = KEYEVENTF_KEYUP;
+            inputs[2].U.ki.dwExtraInfo = HelperSyntheticExtraInfo;
 
             inputs[3].type = INPUT_KEYBOARD;
-            inputs[3].U.ki.wVk = VK_CONTROL;
+            inputs[3].U.ki.wVk = VK_LCONTROL;
             inputs[3].U.ki.dwFlags = KEYEVENTF_KEYUP;
+            inputs[3].U.ki.dwExtraInfo = HelperSyntheticExtraInfo;
 
             SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
         }

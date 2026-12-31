@@ -13,6 +13,7 @@ namespace SelectionHelper
         public bool Enabled = true;
         public bool DragEnabled = true;
         public bool DblClickEnabled = true;
+        public bool SelectAllToolbarEnabled = true;
         public bool CompatFallbackEnabled = true;
         public string TtsVoice = "auto";
         public int TtsRate = 0;
@@ -45,6 +46,14 @@ namespace SelectionHelper
         public string PrimaryTargetLanguage = "zh-Hans";
         public string SecondaryTargetLanguage = "en";
         public bool AltRightClickToolbarEnabled = true;
+        public bool FloatingHotkeyEnabled = true;
+        public string FloatingHotkey = "Alt+A";
+        public bool FloatingHotkeyCtrl = false;
+        public bool FloatingHotkeyAlt = true;
+        public bool FloatingHotkeyShift = false;
+        public bool FloatingHotkeyWin = false;
+        public int FloatingHotkeyVk = 0x41;
+        public HashSet<string> FloatingBypassProcesses = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public string Theme = "dark";
         public string SkinId = "default";
         public ThemePalette ActivePalette = null;
@@ -68,6 +77,8 @@ namespace SelectionHelper
                 "putty", "termius", "herdr", "mobaxterm", "xshell", "securecrt", "kitty"
             };
             for (int i = 0; i < defaultTerminals.Length; i++) Terminals.Add(defaultTerminals[i]);
+
+            FloatingBypassProcesses.Add("blender");
 
             Languages.Add(new LanguageOption("zh-Hans", "简体中文"));
             Languages.Add(new LanguageOption("en", "English"));
@@ -110,6 +121,7 @@ namespace SelectionHelper
         public Point DownPt;
         public Point UpPt;
         public bool IsObsidian;
+        public bool IsFloatingCard;
         public DateTime CreatedUtc;
         public bool ConsumedForAction;
         public bool ReplaceInFlight;
@@ -205,6 +217,12 @@ namespace SelectionHelper
                     reason = "token-expired";
                     return false;
                 }
+                if (token.IsFloatingCard || !string.Equals(token.Editability, "editable", StringComparison.Ordinal))
+                {
+                    token = null;
+                    reason = "not-editable";
+                    return false;
+                }
                 if (token.ReplaceInFlight || token.ConsumedForReplace)
                 {
                     token = null;
@@ -232,7 +250,7 @@ namespace SelectionHelper
             }
         }
 
-        public SelectionToken IssueToken(ProbeOutcome probe, string trigger, bool isObsidian, Point downPt, Point upPt)
+        public SelectionToken IssueToken(ProbeOutcome probe, string trigger, bool isObsidian, Point downPt, Point upPt, bool isFloatingCard = false)
         {
             SelectionToken tok = new SelectionToken();
             tok.TokenId = Guid.NewGuid().ToString("N");
@@ -246,6 +264,7 @@ namespace SelectionHelper
             tok.DownPt = downPt;
             tok.UpPt = upPt;
             tok.IsObsidian = isObsidian;
+            tok.IsFloatingCard = isFloatingCard;
             tok.CreatedUtc = DateTime.UtcNow;
             tok.ConsumedForAction = false;
             tok.Invalidated = false;
@@ -423,6 +442,225 @@ namespace SelectionHelper
         }
 
         /// <summary>
+        /// Focus-only Ctrl+A probe for editable inputs and rich-text editors.
+        /// Rejects terminals, passwords, empty inputs, and read-only documents; never touches clipboard.
+        /// </summary>
+        public ProbeOutcome ProbeSelectAllOffer(HelperConfig config, IntPtr fgHwnd, uint fgPid, string processName)
+        {
+            ProbeOutcome result = new ProbeOutcome();
+            result.Hwnd = fgHwnd;
+            result.Pid = fgPid;
+            result.ProcessName = processName ?? "";
+            result.Editability = "unknown";
+            result.Strategy = "none";
+            result.AnchorRect = NormalizeSelectAllAnchorRect(Rectangle.Empty, Rectangle.Empty, fgHwnd);
+
+            if (fgHwnd == IntPtr.Zero || fgPid == 0)
+            {
+                result.Reason = "no-foreground-window";
+                return result;
+            }
+
+            if (NativeMethods.IsWorkstationLocked())
+            {
+                result.Reason = "workstation-locked";
+                return result;
+            }
+
+            string cls = NativeMethods.GetWindowClassName(fgHwnd);
+            if (ShellIgnoredClasses.Contains(cls))
+            {
+                result.Reason = "shell-surface";
+                return result;
+            }
+
+            if (IsBlacklisted(config, processName))
+            {
+                result.Reason = "rejected:blacklist";
+                return result;
+            }
+
+            if (IsTerminal(config, processName))
+            {
+                result.Reason = "rejected:terminal-select-all";
+                return result;
+            }
+
+            bool isBrowser = IsBrowserProcess(processName);
+            uint fgThread = NativeMethods.GetWindowThreadProcessId(fgHwnd, out fgPid);
+            result.Pid = fgPid;
+            NativeMethods.GUITHREADINFO gti;
+            bool hasGti;
+            IntPtr focusHwnd = GetFocusedWindowInfo(fgHwnd, fgThread, out gti, out hasGti);
+
+            if (IsWin32PasswordEdit(focusHwnd))
+            {
+                result.Reason = "rejected:password";
+                return result;
+            }
+
+            // Layer 1: Focus-only UIA probe (never FromPoint).
+            UiaSelectAllResult uia = InspectUiaSelectAllWithTimeout(fgHwnd, fgPid, false, 360);
+            if (uia != null)
+            {
+                if (uia.IsPassword)
+                {
+                    result.Reason = "rejected:password";
+                    return result;
+                }
+                if (uia.HasEmptyValue)
+                {
+                    result.Reason = "rejected:empty-input";
+                    return result;
+                }
+                if (uia.HasSelection)
+                {
+                    bool isWin32ClassicEdit = IsClassicEditClass(NativeMethods.GetWindowClassName(focusHwnd));
+                    bool isValueFallback = string.Equals(uia.Strategy, "uia-value", StringComparison.Ordinal);
+                    if (!(isValueFallback && isWin32ClassicEdit))
+                    {
+                        bool isEditable = string.Equals(uia.Editability, "editable", StringComparison.Ordinal) ||
+                                          string.Equals(GetWin32Editability(focusHwnd), "editable", StringComparison.Ordinal);
+                        if (!isEditable)
+                        {
+                            result.Reason = "rejected:not-editable";
+                            return result;
+                        }
+                        result.Offered = true;
+                        result.Reason = "offered";
+                        result.Strategy = string.IsNullOrEmpty(uia.Strategy) ? "uia" : uia.Strategy;
+                        result.Editability = "editable";
+                        result.AnchorRect = NormalizeSelectAllAnchorRect(uia.SelectionRect, uia.EditableHostRect, fgHwnd);
+                        return result;
+                    }
+                }
+                if (uia.TextPatternSupported && !uia.HasSelection)
+                {
+                    result.Reason = "rejected:no-selection";
+                    return result;
+                }
+            }
+            else if (isBrowser)
+            {
+                result.Reason = "rejected:uia-timeout-browser";
+                return result;
+            }
+
+            // Layer 2: Win32 Edit / RichEdit.
+            int selStart, selEnd;
+            if (string.Equals(GetWin32Editability(focusHwnd), "editable", StringComparison.Ordinal) &&
+                TryGetWin32EditSelectionRange(focusHwnd, out selStart, out selEnd) &&
+                selEnd > selStart)
+            {
+                Rectangle editRect;
+                NativeMethods.TryGetWindowRect(focusHwnd, out editRect);
+                result.Offered = true;
+                result.Reason = "offered";
+                result.Strategy = "win32";
+                result.Editability = "editable";
+                result.AnchorRect = NormalizeSelectAllAnchorRect(editRect, editRect, fgHwnd);
+                return result;
+            }
+
+            // Layer 3: Non-UIA caret-verified DirectUI/Qt fallback (exclude classic Win32 Edit/RichEdit where Layer 2 already checked EM_GETSEL).
+            if (config.CompatFallbackEnabled &&
+                !isBrowser &&
+                !IsClassicEditClass(NativeMethods.GetWindowClassName(focusHwnd)) &&
+                (uia == null || (!uia.HasEmptyValue && !string.Equals(uia.Editability, "readonly", StringComparison.Ordinal))) &&
+                hasGti &&
+                (gti.hwndCaret != IntPtr.Zero || (gti.flags & NativeMethods.GUI_CARETBLINKING) != 0))
+            {
+                Rectangle caretRect = Rectangle.Empty;
+                int cw = gti.rcCaret.Right - gti.rcCaret.Left;
+                int ch = gti.rcCaret.Bottom - gti.rcCaret.Top;
+                if (cw >= 0 && ch > 0)
+                {
+                    IntPtr caretHwnd = gti.hwndCaret != IntPtr.Zero ? gti.hwndCaret : focusHwnd;
+                    NativeMethods.POINT pt = new NativeMethods.POINT { X = gti.rcCaret.Left, Y = gti.rcCaret.Top };
+                    if (caretHwnd != IntPtr.Zero && NativeMethods.ClientToScreen(caretHwnd, ref pt))
+                    {
+                        caretRect = new Rectangle(pt.X, pt.Y, Math.Max(4, cw), Math.Max(14, ch));
+                    }
+                }
+                Rectangle focusRect;
+                NativeMethods.TryGetWindowRect(focusHwnd, out focusRect);
+                result.Offered = true;
+                result.Reason = "offered";
+                result.Strategy = "caret-fallback";
+                result.Editability = "editable";
+                result.AnchorRect = NormalizeSelectAllAnchorRect(caretRect, focusRect, fgHwnd);
+                return result;
+            }
+
+            result.Reason = "rejected:not-editable-or-empty";
+            return result;
+        }
+
+        private static bool IsUsableRect(Rectangle r)
+        {
+            return !r.IsEmpty && r.Width > 0 && r.Height > 0;
+        }
+
+        private static Rectangle ToDrawingRect(System.Windows.Rect r)
+        {
+            if (r.IsEmpty || double.IsNaN(r.X) || double.IsNaN(r.Y) || double.IsInfinity(r.X) || double.IsInfinity(r.Y) || r.Width <= 0 || r.Height <= 0)
+            {
+                return Rectangle.Empty;
+            }
+            return new Rectangle(
+                (int)Math.Round(r.Left),
+                (int)Math.Round(r.Top),
+                Math.Max(4, (int)Math.Round(r.Width)),
+                Math.Max(14, (int)Math.Round(r.Height)));
+        }
+
+        private static Rectangle NormalizeSelectAllAnchorRect(Rectangle selRect, Rectangle hostRect, IntPtr fgHwnd)
+        {
+            Rectangle fgBounds = Rectangle.Empty;
+            NativeMethods.TryGetVisibleWindowBounds(fgHwnd, out fgBounds);
+
+            Rectangle chosen;
+            if (IsUsableRect(selRect))
+            {
+                chosen = selRect;
+            }
+            else if (IsUsableRect(hostRect))
+            {
+                chosen = hostRect;
+            }
+            else if (IsUsableRect(fgBounds))
+            {
+                chosen = fgBounds;
+            }
+            else
+            {
+                Point cur = System.Windows.Forms.Cursor.Position;
+                return new Rectangle(cur.X, cur.Y, 4, 20);
+            }
+
+            if (IsUsableRect(fgBounds))
+            {
+                Rectangle clipped = Rectangle.Intersect(chosen, fgBounds);
+                if (IsUsableRect(clipped))
+                {
+                    chosen = clipped;
+                }
+                else if (IsUsableRect(hostRect))
+                {
+                    Rectangle hostClipped = Rectangle.Intersect(hostRect, fgBounds);
+                    chosen = IsUsableRect(hostClipped) ? hostClipped : fgBounds;
+                }
+                else
+                {
+                    chosen = fgBounds;
+                }
+            }
+
+            int cappedH = Math.Max(1, Math.Min(chosen.Height, 36));
+            return new Rectangle(chosen.Left, chosen.Top, Math.Max(4, chosen.Width), cappedH);
+        }
+
+        /// <summary>
         /// Executes ONLY after the user explicitly clicks Translate or Read Aloud.
         /// Re-validates source HWND, PID, lock state, blacklist, and password protection before reading once.
         /// </summary>
@@ -451,6 +689,81 @@ namespace SelectionHelper
             bool isBrowser = IsBrowserProcess(procName);
             bool allowDescendantUia = !isBrowser;
             outcome.Editability = isTerminal ? "readonly" : tok.Editability;
+
+            if (string.Equals(tok.Trigger, "select_all", StringComparison.Ordinal))
+            {
+                if (isTerminal)
+                {
+                    outcome.Reason = "rejected:terminal-select-all";
+                    return outcome;
+                }
+                outcome.Editability = "editable";
+
+                UiaSelectAllResult uiaSelectAll = InspectUiaSelectAllWithTimeout(currentFg, currentPid, true, 450);
+                if (uiaSelectAll != null)
+                {
+                    if (uiaSelectAll.IsPassword)
+                    {
+                        outcome.Reason = "rejected:password";
+                        return outcome;
+                    }
+                    if (!string.IsNullOrWhiteSpace(uiaSelectAll.Text))
+                    {
+                        outcome.Ok = true;
+                        outcome.Text = uiaSelectAll.Text.Trim();
+                        outcome.Strategy = "uia";
+                        outcome.Reason = "ok";
+                        outcome.Editability = "editable";
+                        return outcome;
+                    }
+                }
+                else if (isBrowser)
+                {
+                    outcome.Reason = "rejected:uia-timeout-browser";
+                    return outcome;
+                }
+
+                string win32Sel = TryReadWin32EditSelection(focusHwnd);
+                if (!string.IsNullOrWhiteSpace(win32Sel))
+                {
+                    outcome.Ok = true;
+                    outcome.Text = win32Sel.Trim();
+                    outcome.Strategy = "win32";
+                    outcome.Reason = "ok";
+                    outcome.Editability = "editable";
+                    return outcome;
+                }
+
+                if (config.CompatFallbackEnabled && !isTerminal)
+                {
+                    string copiedSel = TryReadViaSafeClipboardCopy(tok.Hwnd);
+                    if (!string.IsNullOrWhiteSpace(copiedSel))
+                    {
+                        outcome.Ok = true;
+                        outcome.Text = copiedSel.Trim();
+                        outcome.Strategy = "clipboard-fallback";
+                        outcome.Reason = "ok";
+                        outcome.Editability = "editable";
+                        return outcome;
+                    }
+                }
+
+                if (uiaSelectAll != null &&
+                    !uiaSelectAll.TextPatternSupported &&
+                    !string.IsNullOrWhiteSpace(uiaSelectAll.ValueFallbackText) &&
+                    (!config.CompatFallbackEnabled || string.Equals(tok.Strategy, "uia-value", StringComparison.Ordinal)))
+                {
+                    outcome.Ok = true;
+                    outcome.Text = uiaSelectAll.ValueFallbackText.Trim();
+                    outcome.Strategy = "uia-value";
+                    outcome.Reason = "ok";
+                    outcome.Editability = "editable";
+                    return outcome;
+                }
+
+                outcome.Reason = "no-selection-found";
+                return outcome;
+            }
 
             // Layer 1: UIA TextPattern read (including terminal RangeFromPoint fallback for VT-mouse TUIs like Codex/Claude/vim/tmux).
             UiaInspectResult uiaRead = InspectUiaWithTimeout(currentFg, currentPid, tok.DownPt, tok.UpPt, tok.Trigger, allowDescendantUia, isTerminal, true, 450);
@@ -845,6 +1158,21 @@ namespace SelectionHelper
             public Rectangle SelectionRect = Rectangle.Empty;
         }
 
+        private sealed class UiaSelectAllResult
+        {
+            public bool IsPassword;
+            public bool TextPatternSupported;
+            public bool HasSelection;
+            public bool HasEmptyValue;
+            public bool HasNonEmptyEditableValue;
+            public string ValueFallbackText;
+            public string Text;
+            public string Strategy = "uia";
+            public string Editability = "unknown";
+            public Rectangle SelectionRect = Rectangle.Empty;
+            public Rectangle EditableHostRect = Rectangle.Empty;
+        }
+
         private static T RunUiaMtaWithTimeout<T>(Func<T> work, int timeoutMs) where T : class
         {
             if (Interlocked.Increment(ref _inFlightUiaWorkers) > 4)
@@ -898,6 +1226,286 @@ namespace SelectionHelper
             {
                 return InspectUiaCore(fgHwnd, expectedPid, downPt, upPt, trigger, allowDescendantScan, isTerminal, readFullText);
             }, timeoutMs);
+        }
+
+        private static UiaSelectAllResult InspectUiaSelectAllWithTimeout(
+            IntPtr fgHwnd,
+            uint expectedPid,
+            bool readFullText,
+            int timeoutMs)
+        {
+            return RunUiaMtaWithTimeout<UiaSelectAllResult>(delegate
+            {
+                return InspectUiaSelectAllCore(fgHwnd, expectedPid, readFullText);
+            }, timeoutMs);
+        }
+
+        private static bool IsEditableDocumentElement(AutomationElement doc, bool hasVal, ValuePattern vp)
+        {
+            if (hasVal && vp != null)
+            {
+                return !vp.Current.IsReadOnly;
+            }
+            string lct = (doc.Current.LocalizedControlType ?? "").ToLowerInvariant();
+            return lct.IndexOf("edit", StringComparison.Ordinal) >= 0 ||
+                   lct.IndexOf("编辑", StringComparison.Ordinal) >= 0;
+        }
+
+        private static UiaSelectAllResult InspectUiaSelectAllCore(IntPtr fgHwnd, uint expectedPid, bool readFullText)
+        {
+            UiaSelectAllResult res = new UiaSelectAllResult();
+            AutomationElement focused = null;
+            try { focused = AutomationElement.FocusedElement; } catch { }
+            if (focused == null || !ElementBelongsToForeground(focused, fgHwnd, expectedPid))
+            {
+                return res;
+            }
+
+            if (IsElementOrAncestorPassword(focused, fgHwnd, expectedPid))
+            {
+                res.IsPassword = true;
+                return res;
+            }
+
+            // Walk up from focused (up to 6 levels within foreground boundary) to locate the editable host without climbing into an outer read-only Document/Window.
+            AutomationElement editableHost = null;
+            AutomationElement cur = focused;
+            for (int depth = 0; depth <= 6 && cur != null; depth++)
+            {
+                try
+                {
+                    if (cur.Current.IsPassword)
+                    {
+                        res.IsPassword = true;
+                        return res;
+                    }
+                    bool isFgRoot;
+                    if (!IsWithinForegroundBoundary(cur, fgHwnd, expectedPid, out isFgRoot)) break;
+
+                    ControlType ct = cur.Current.ControlType;
+                    if (ct == ControlType.Window) break;
+
+                    bool hasVal = false;
+                    ValuePattern curVp = null;
+                    object valObj;
+                    if (cur.TryGetCurrentPattern(ValuePattern.Pattern, out valObj))
+                    {
+                        hasVal = true;
+                        curVp = (ValuePattern)valObj;
+                    }
+
+                    bool isDoc = (ct == ControlType.Document);
+                    bool isEditOrCombo = (ct == ControlType.Edit || ct == ControlType.ComboBox);
+                    bool isEditableDoc = false;
+                    if (isDoc)
+                    {
+                        isEditableDoc = IsEditableDocumentElement(cur, hasVal, curVp);
+                        if (!isEditableDoc)
+                        {
+                            if (hasVal && curVp.Current.IsReadOnly && editableHost == null)
+                            {
+                                res.Editability = "readonly";
+                            }
+                            break;
+                        }
+                    }
+
+                    if (isEditOrCombo || isEditableDoc || (ct != ControlType.Hyperlink && hasVal && !curVp.Current.IsReadOnly))
+                    {
+                        if (hasVal && curVp.Current.IsReadOnly)
+                        {
+                            res.Editability = "readonly";
+                            return res;
+                        }
+                        if (isEditOrCombo && !cur.Current.IsEnabled)
+                        {
+                            res.Editability = "readonly";
+                            return res;
+                        }
+                        editableHost = cur;
+                        res.EditableHostRect = ToDrawingRect(cur.Current.BoundingRectangle);
+                        res.Editability = "editable";
+                        break;
+                    }
+
+                    if (ct != ControlType.Hyperlink && hasVal && curVp.Current.IsReadOnly)
+                    {
+                        res.Editability = "readonly";
+                        return res;
+                    }
+
+                    if (isFgRoot) break;
+                    cur = TreeWalker.ControlViewWalker.GetParent(cur);
+                }
+                catch
+                {
+                    break;
+                }
+            }
+
+            // Locate ValuePattern on focused (or editableHost) first to detect readonly controls and save fallback reference,
+            // but inspect TextPattern.GetSelection() BEFORE rejecting on an empty ValuePattern.Current.Value.
+            AutomationElement vpTarget = null;
+            ValuePattern vp = null;
+            try
+            {
+                object focusedValObj;
+                ControlType focusedCt = focused.Current.ControlType;
+                if (focusedCt != ControlType.Hyperlink && focused.TryGetCurrentPattern(ValuePattern.Pattern, out focusedValObj))
+                {
+                    vpTarget = focused;
+                    vp = (ValuePattern)focusedValObj;
+                }
+                else if (editableHost != null && !SameAutomationElement(editableHost, focused))
+                {
+                    object hostValObj;
+                    if (editableHost.TryGetCurrentPattern(ValuePattern.Pattern, out hostValObj))
+                    {
+                        vpTarget = editableHost;
+                        vp = (ValuePattern)hostValObj;
+                    }
+                }
+            }
+            catch { }
+
+            bool vpReadOnly = false;
+            if (vp != null)
+            {
+                try
+                {
+                    vpReadOnly = vp.Current.IsReadOnly;
+                    if (vpReadOnly)
+                    {
+                        res.Editability = "readonly";
+                        return res;
+                    }
+                }
+                catch { }
+            }
+
+            // Check TextPattern FIRST starting at focused and walking ancestors ONLY up to the editable host boundary.
+            cur = focused;
+            int maxTpDepth = editableHost != null ? 6 : 0;
+            for (int depth = 0; depth <= maxTpDepth && cur != null; depth++)
+            {
+                try
+                {
+                    if (cur.Current.IsPassword)
+                    {
+                        res.IsPassword = true;
+                        return res;
+                    }
+                    bool isFgRoot;
+                    if (!IsWithinForegroundBoundary(cur, fgHwnd, expectedPid, out isFgRoot)) break;
+
+                    bool atEditableHost = editableHost != null && SameAutomationElement(cur, editableHost);
+                    ControlType ct = cur.Current.ControlType;
+                    if (ct == ControlType.Window) break;
+                    if (depth > 0 && ct == ControlType.Document && !atEditableHost) break;
+
+                    object patObj;
+                    if (cur.TryGetCurrentPattern(TextPattern.Pattern, out patObj))
+                    {
+                        res.TextPatternSupported = true;
+                        TextPattern tp = (TextPattern)patObj;
+                        if (!readFullText)
+                        {
+                            System.Windows.Automation.Text.TextPatternRange[] ranges = tp.GetSelection();
+                            if (ranges != null && ranges.Length > 0)
+                            {
+                                // Bounded 64-char sample handles leading blank lines after Ctrl+A without storing text.
+                                string sample = ranges[0].GetText(64);
+                                if (!string.IsNullOrWhiteSpace(sample))
+                                {
+                                    res.HasSelection = true;
+                                    res.Strategy = "uia";
+                                    res.SelectionRect = ExtractVisibleSelectionBounds(ranges[0], fgHwnd, res.EditableHostRect);
+                                    return res;
+                                }
+                            }
+                            res.HasSelection = false;
+                            return res;
+                        }
+                        else
+                        {
+                            string text = ReadTextFromPattern(tp);
+                            if (!string.IsNullOrWhiteSpace(text))
+                            {
+                                res.HasSelection = true;
+                                res.Text = text;
+                                res.Strategy = "uia";
+                                try
+                                {
+                                    System.Windows.Automation.Text.TextPatternRange[] ranges = tp.GetSelection();
+                                    if (ranges != null && ranges.Length > 0) res.SelectionRect = ExtractVisibleSelectionBounds(ranges[0], fgHwnd, res.EditableHostRect);
+                                }
+                                catch { }
+                                return res;
+                            }
+                            return res;
+                        }
+                    }
+
+                    if (atEditableHost || isFgRoot) break;
+                    cur = TreeWalker.ControlViewWalker.GetParent(cur);
+                }
+                catch
+                {
+                    break;
+                }
+            }
+
+            // Only evaluate ValuePattern.Current.Value emptiness/fallback when TextPattern is NOT supported.
+            if (vp != null && !vpReadOnly)
+            {
+                try
+                {
+                    string val = vp.Current.Value;
+                    if (string.IsNullOrWhiteSpace(val))
+                    {
+                        res.HasEmptyValue = true;
+                        return res;
+                    }
+                    res.HasNonEmptyEditableValue = true;
+                    if (readFullText)
+                    {
+                        res.ValueFallbackText = val;
+                    }
+                    if (string.Equals(res.Editability, "unknown", StringComparison.Ordinal))
+                    {
+                        res.Editability = "editable";
+                    }
+                    if (res.EditableHostRect.IsEmpty && vpTarget != null)
+                    {
+                        res.EditableHostRect = ToDrawingRect(vpTarget.Current.BoundingRectangle);
+                    }
+                }
+                catch { }
+            }
+
+            bool isValueTextHost = false;
+            if (editableHost != null)
+            {
+                try
+                {
+                    ControlType hostCt = editableHost.Current.ControlType;
+                    isValueTextHost = (hostCt == ControlType.Edit || hostCt == ControlType.Document);
+                }
+                catch { }
+            }
+            if (!res.TextPatternSupported &&
+                isValueTextHost &&
+                string.Equals(res.Editability, "editable", StringComparison.Ordinal) &&
+                res.HasNonEmptyEditableValue)
+            {
+                if (!readFullText)
+                {
+                    res.HasSelection = true;
+                    res.Strategy = "uia-value";
+                    res.SelectionRect = res.EditableHostRect;
+                }
+            }
+            return res;
         }
 
         private const int MaxUiaAncestorDepth = 24;
@@ -1597,12 +2205,26 @@ namespace SelectionHelper
                 }
                 if (ct == ControlType.Text || ct == ControlType.Hyperlink || ct == ControlType.ListItem)
                 {
-                    // Walk up up to 4 levels to see if this leaf sits inside an Edit or editable ValuePattern control (e.g. role="combobox" contenteditable).
+                    // Walk up up to 6 levels to see if this leaf sits inside an Edit or editable ValuePattern/Document control (e.g. role="combobox" or contenteditable).
                     AutomationElement parent = TreeWalker.ControlViewWalker.GetParent(el);
-                    for (int i = 0; i < 4 && parent != null; i++)
+                    for (int i = 0; i < 6 && parent != null; i++)
                     {
                         ControlType pct = parent.Current.ControlType;
-                        if (pct == ControlType.Document || pct == ControlType.Window) break;
+                        if (pct == ControlType.Window) break;
+                        if (pct == ControlType.Document)
+                        {
+                            object docVal;
+                            if (parent.TryGetCurrentPattern(ValuePattern.Pattern, out docVal))
+                            {
+                                return ((ValuePattern)docVal).Current.IsReadOnly ? "readonly" : "editable";
+                            }
+                            string docLct = (parent.Current.LocalizedControlType ?? "").ToLowerInvariant();
+                            if (docLct.IndexOf("edit", StringComparison.Ordinal) >= 0 || docLct.IndexOf("编辑", StringComparison.Ordinal) >= 0)
+                            {
+                                return "editable";
+                            }
+                            break;
+                        }
                         if (pct == ControlType.Edit)
                         {
                             object pv;
@@ -1624,6 +2246,87 @@ namespace SelectionHelper
             return "unknown";
         }
 
+        private static bool IsValidFinitePositiveRect(System.Windows.Rect r)
+        {
+            return !r.IsEmpty &&
+                   !double.IsNaN(r.X) && !double.IsInfinity(r.X) &&
+                   !double.IsNaN(r.Y) && !double.IsInfinity(r.Y) &&
+                   !double.IsNaN(r.Width) && !double.IsInfinity(r.Width) &&
+                   !double.IsNaN(r.Height) && !double.IsInfinity(r.Height) &&
+                   r.Width > 0 && r.Height > 0;
+        }
+
+        private static Rectangle ExtractVisibleSelectionBounds(System.Windows.Automation.Text.TextPatternRange range, IntPtr fgHwnd, Rectangle clipHost)
+        {
+            try
+            {
+                Rectangle fgBounds = Rectangle.Empty;
+                NativeMethods.TryGetVisibleWindowBounds(fgHwnd, out fgBounds);
+                Rectangle clipBounds = fgBounds;
+                if (IsUsableRect(clipHost))
+                {
+                    if (IsUsableRect(fgBounds))
+                    {
+                        Rectangle inter = Rectangle.Intersect(clipHost, fgBounds);
+                        if (IsUsableRect(inter)) clipBounds = inter;
+                    }
+                    else
+                    {
+                        clipBounds = clipHost;
+                    }
+                }
+                System.Windows.Rect[] rects = range.GetBoundingRectangles();
+                if (rects == null || rects.Length == 0) return Rectangle.Empty;
+
+                bool hasClip = IsUsableRect(clipBounds);
+                bool found = false;
+                int matched = 0;
+                double minX = 0, minY = 0, maxX = 0, maxY = 0;
+                int scanLimit = Math.Min(rects.Length, 1024);
+                for (int i = 0; i < scanLimit && matched < 12; i++)
+                {
+                    System.Windows.Rect r = rects[i];
+                    if (!IsValidFinitePositiveRect(r))
+                    {
+                        continue;
+                    }
+                    if (hasClip)
+                    {
+                        if (r.Right <= clipBounds.Left || r.Left >= clipBounds.Right || r.Bottom <= clipBounds.Top || r.Top >= clipBounds.Bottom)
+                        {
+                            continue;
+                        }
+                    }
+                    if (!found)
+                    {
+                        minX = r.Left;
+                        minY = r.Top;
+                        maxX = r.Right;
+                        maxY = r.Bottom;
+                        found = true;
+                    }
+                    else
+                    {
+                        if (r.Left < minX) minX = r.Left;
+                        if (r.Top < minY) minY = r.Top;
+                        if (r.Right > maxX) maxX = r.Right;
+                        if (r.Bottom > maxY) maxY = r.Bottom;
+                    }
+                    matched++;
+                }
+                if (found)
+                {
+                    return new Rectangle(
+                        (int)Math.Round(minX),
+                        (int)Math.Round(minY),
+                        Math.Max(4, (int)Math.Round(maxX - minX)),
+                        Math.Max(14, (int)Math.Round(maxY - minY)));
+                }
+            }
+            catch { }
+            return ExtractSelectionBounds(range);
+        }
+
         private static Rectangle ExtractSelectionBounds(System.Windows.Automation.Text.TextPatternRange range)
         {
             try
@@ -1631,13 +2334,13 @@ namespace SelectionHelper
                 System.Windows.Rect[] rects = range.GetBoundingRectangles();
                 if (rects == null || rects.Length == 0) return Rectangle.Empty;
                 System.Windows.Rect first = rects[0];
-                if (double.IsNaN(first.X) || double.IsInfinity(first.X) || first.Width <= 0 || first.Height <= 0)
+                if (!IsValidFinitePositiveRect(first))
                     return Rectangle.Empty;
                 double minX = first.Left, minY = first.Top, maxX = first.Right, maxY = first.Bottom;
                 for (int i = 1; i < rects.Length && i < 12; i++)
                 {
                     System.Windows.Rect r = rects[i];
-                    if (double.IsNaN(r.X) || r.Width <= 0 || r.Height <= 0) continue;
+                    if (!IsValidFinitePositiveRect(r)) continue;
                     if (r.Left < minX) minX = r.Left;
                     if (r.Top < minY) minY = r.Top;
                     if (r.Right > maxX) maxX = r.Right;

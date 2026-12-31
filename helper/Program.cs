@@ -63,6 +63,17 @@ namespace SelectionHelper
         private int _clickCount;
         private bool _swallowingAltRightClick;
         private uint _lastHotkeyTick;
+        private volatile bool _physLCtrl, _physRCtrl, _physGenericCtrl;
+        private volatile bool _physLAlt, _physRAlt, _physGenericAlt;
+        private volatile bool _physLShift, _physRShift, _physGenericShift;
+        private volatile bool _physLWin, _physRWin;
+        private bool _physADown;
+        private uint _physLCtrlTick, _physRCtrlTick, _physGenericCtrlTick;
+        private uint _physLAltTick, _physRAltTick, _physGenericAltTick;
+        private uint _physLShiftTick, _physRShiftTick, _physGenericShiftTick;
+        private uint _physLWinTick, _physRWinTick;
+        private uint _lastObsidianProbeTick;
+        private int _selectAllSeq;
         private volatile bool _fgBlacklistedOrLocked;
         private IntPtr _lastCheckedFgHwnd = IntPtr.Zero;
         private uint _cancelFocusGraceUntilTick;
@@ -83,6 +94,12 @@ namespace SelectionHelper
         private List<string> _ocrLanguages = new List<string>();
         private bool _ocrAvailable;
         private bool _shuttingDown;
+        private readonly HashSet<long> _floatingCardHwnds = new HashSet<long>();
+        private bool _floatingHotkeyLatched;
+        private readonly uint _fmtExcludeMonitor;
+        private readonly uint _fmtViewerIgnore;
+        private readonly uint _fmtHtml;
+        private readonly uint _fmtRtf;
 
         private sealed class ScreenshotSession : IDisposable
         {
@@ -128,7 +145,8 @@ namespace SelectionHelper
             public bool WindowMovedOrResized;
             public IntPtr DownFgHwnd;
             public Rectangle DownFgRect;
-            public string Trigger; // drag | dblclick
+            public string Trigger; // drag | dblclick | select_all
+            public int SelectAllSeq;
         }
 
         private sealed class PendingObsidianProbe
@@ -138,6 +156,8 @@ namespace SelectionHelper
             public uint Pid;
             public string Trigger;
             public Point UpPt;
+            public int SelectAllSeq;
+            public bool IsFloatingCard;
             public DateTime CreatedUtc;
         }
 
@@ -155,6 +175,11 @@ namespace SelectionHelper
             HelperUtils.ForceHandleCreated(_pill);
             HelperUtils.ForceHandleCreated(_card);
             _uiCtx = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
+
+            _fmtExcludeMonitor = NativeMethods.RegisterClipboardFormat("ExcludeClipboardContentFromMonitorProcessing");
+            _fmtViewerIgnore = NativeMethods.RegisterClipboardFormat("ClipboardViewerIgnore");
+            _fmtHtml = NativeMethods.RegisterClipboardFormat("HTML Format");
+            _fmtRtf = NativeMethods.RegisterClipboardFormat("Rich Text Format");
 
             WireOverlayEvents();
             _tts.StateChanged += OnTtsStateChanged;
@@ -291,6 +316,24 @@ namespace SelectionHelper
                     EmitCancelTranslation(tokenId, null);
                 }
             };
+            _card.PinToFloatingRequested += delegate(string tokenId, string src, string trans, string tgt, string mode, bool isComplete, bool isTruncated)
+            {
+                _previewMode = false;
+                _tts.Stop();
+                DisposeScreenshotSession();
+                _engine.InvalidateActiveToken();
+                _overlaySourceHwnd = IntPtr.Zero;
+                Dictionary<string, object> msg = new Dictionary<string, object>();
+                msg["type"] = "pin_to_floating_card";
+                msg["token"] = tokenId ?? "";
+                msg["sourceText"] = src ?? "";
+                msg["translatedText"] = trans ?? "";
+                msg["targetLanguage"] = tgt ?? "";
+                msg["mode"] = string.IsNullOrEmpty(mode) ? "translate" : mode;
+                msg["isComplete"] = isComplete;
+                msg["isTruncated"] = isTruncated;
+                Emit(msg);
+            };
             _card.FontScaleChanged += delegate(int nextFontScale)
             {
                 _config.TranslationFontScale = ScaleBounds.ClampFont(nextFontScale);
@@ -304,11 +347,210 @@ namespace SelectionHelper
 
         private void InstallHooks()
         {
+            SyncInitialPhysicalModifiers();
             _mouseProc = LowLevelMouseCallback;
             _kbdProc = LowLevelKeyboardCallback;
             IntPtr hMod = NativeMethods.GetModuleHandle(null);
             _mouseHook = NativeMethods.SetWindowsHookEx(NativeMethods.WH_MOUSE_LL, _mouseProc, hMod, 0);
             _kbdHook = NativeMethods.SetWindowsHookEx(NativeMethods.WH_KEYBOARD_LL, _kbdProc, hMod, 0);
+        }
+
+        private void SyncInitialPhysicalModifiers()
+        {
+            uint nowTick = unchecked((uint)Environment.TickCount);
+            _physLCtrl = NativeMethods.IsKeyDown(NativeMethods.VK_LCONTROL);
+            _physRCtrl = NativeMethods.IsKeyDown(NativeMethods.VK_RCONTROL);
+            _physGenericCtrl = false;
+            _physLAlt = NativeMethods.IsKeyDown(NativeMethods.VK_LMENU);
+            _physRAlt = NativeMethods.IsKeyDown(NativeMethods.VK_RMENU);
+            _physGenericAlt = false;
+            _physLShift = NativeMethods.IsKeyDown(NativeMethods.VK_LSHIFT);
+            _physRShift = NativeMethods.IsKeyDown(NativeMethods.VK_RSHIFT);
+            _physGenericShift = false;
+            _physLWin = NativeMethods.IsKeyDown(NativeMethods.VK_LWIN);
+            _physRWin = NativeMethods.IsKeyDown(NativeMethods.VK_RWIN);
+            _physLCtrlTick = nowTick;
+            _physRCtrlTick = nowTick;
+            _physGenericCtrlTick = nowTick;
+            _physLAltTick = nowTick;
+            _physRAltTick = nowTick;
+            _physGenericAltTick = nowTick;
+            _physLShiftTick = nowTick;
+            _physRShiftTick = nowTick;
+            _physGenericShiftTick = nowTick;
+            _physLWinTick = nowTick;
+            _physRWinTick = nowTick;
+        }
+
+        private void ResetPhysicalModifiers()
+        {
+            _physLCtrl = false;
+            _physRCtrl = false;
+            _physGenericCtrl = false;
+            _physLAlt = false;
+            _physRAlt = false;
+            _physGenericAlt = false;
+            _physLShift = false;
+            _physRShift = false;
+            _physGenericShift = false;
+            _physLWin = false;
+            _physRWin = false;
+            _physADown = false;
+            _floatingHotkeyLatched = false;
+        }
+
+        private void UpdatePhysicalModifier(uint vk, bool isUp, uint nowTick)
+        {
+            bool down = !isUp;
+            switch (vk)
+            {
+                case NativeMethods.VK_LCONTROL:
+                    _physLCtrl = down;
+                    if (down) _physLCtrlTick = nowTick;
+                    else _physGenericCtrl = false;
+                    break;
+                case NativeMethods.VK_RCONTROL:
+                    _physRCtrl = down;
+                    if (down) _physRCtrlTick = nowTick;
+                    else _physGenericCtrl = false;
+                    break;
+                case NativeMethods.VK_CONTROL:
+                    _physGenericCtrl = down;
+                    if (down) _physGenericCtrlTick = nowTick;
+                    else { _physLCtrl = false; _physRCtrl = false; }
+                    break;
+                case NativeMethods.VK_LMENU:
+                    _physLAlt = down;
+                    if (down) _physLAltTick = nowTick;
+                    else _physGenericAlt = false;
+                    break;
+                case NativeMethods.VK_RMENU:
+                    _physRAlt = down;
+                    if (down) _physRAltTick = nowTick;
+                    else _physGenericAlt = false;
+                    break;
+                case NativeMethods.VK_MENU:
+                    _physGenericAlt = down;
+                    if (down) _physGenericAltTick = nowTick;
+                    else { _physLAlt = false; _physRAlt = false; }
+                    break;
+                case NativeMethods.VK_LSHIFT:
+                    _physLShift = down;
+                    if (down) _physLShiftTick = nowTick;
+                    else _physGenericShift = false;
+                    break;
+                case NativeMethods.VK_RSHIFT:
+                    _physRShift = down;
+                    if (down) _physRShiftTick = nowTick;
+                    else _physGenericShift = false;
+                    break;
+                case NativeMethods.VK_SHIFT:
+                    _physGenericShift = down;
+                    if (down) _physGenericShiftTick = nowTick;
+                    else { _physLShift = false; _physRShift = false; }
+                    break;
+                case NativeMethods.VK_LWIN:
+                    _physLWin = down;
+                    if (down) _physLWinTick = nowTick;
+                    break;
+                case NativeMethods.VK_RWIN:
+                    _physRWin = down;
+                    if (down) _physRWinTick = nowTick;
+                    break;
+            }
+        }
+
+        private void ResolvePhysicalHookModifiers(uint nowTick, out bool ctrl, out bool alt, out bool shift, out bool win)
+        {
+            const uint graceMs = 250u;
+            const uint genericMaxHoldMs = 500u;
+
+            if (_physLCtrl && unchecked(nowTick - _physLCtrlTick) >= graceMs && !NativeMethods.IsKeyDown(NativeMethods.VK_LCONTROL)) _physLCtrl = false;
+            if (_physRCtrl && unchecked(nowTick - _physRCtrlTick) >= graceMs && !NativeMethods.IsKeyDown(NativeMethods.VK_RCONTROL)) _physRCtrl = false;
+            if (_physLAlt && unchecked(nowTick - _physLAltTick) >= graceMs && !NativeMethods.IsKeyDown(NativeMethods.VK_LMENU)) _physLAlt = false;
+            if (_physRAlt && unchecked(nowTick - _physRAltTick) >= graceMs && !NativeMethods.IsKeyDown(NativeMethods.VK_RMENU)) _physRAlt = false;
+            if (_physLShift && unchecked(nowTick - _physLShiftTick) >= graceMs && !NativeMethods.IsKeyDown(NativeMethods.VK_LSHIFT)) _physLShift = false;
+            if (_physRShift && unchecked(nowTick - _physRShiftTick) >= graceMs && !NativeMethods.IsKeyDown(NativeMethods.VK_RSHIFT)) _physRShift = false;
+            if (_physLWin && unchecked(nowTick - _physLWinTick) >= graceMs && !NativeMethods.IsKeyDown(NativeMethods.VK_LWIN)) _physLWin = false;
+            if (_physRWin && unchecked(nowTick - _physRWinTick) >= graceMs && !NativeMethods.IsKeyDown(NativeMethods.VK_RWIN)) _physRWin = false;
+
+            if (_physGenericCtrl && unchecked(nowTick - _physGenericCtrlTick) >= graceMs)
+            {
+                if (!NativeMethods.IsPhysicalCtrlDown() &&
+                    (!NativeMethods.IsKeyDown(NativeMethods.VK_CONTROL) || unchecked(nowTick - _physGenericCtrlTick) >= genericMaxHoldMs))
+                {
+                    _physGenericCtrl = false;
+                }
+            }
+            if (_physGenericAlt && unchecked(nowTick - _physGenericAltTick) >= graceMs)
+            {
+                if (!NativeMethods.IsPhysicalAltDown() &&
+                    (!NativeMethods.IsKeyDown(NativeMethods.VK_MENU) || unchecked(nowTick - _physGenericAltTick) >= genericMaxHoldMs))
+                {
+                    _physGenericAlt = false;
+                }
+            }
+            if (_physGenericShift && unchecked(nowTick - _physGenericShiftTick) >= graceMs)
+            {
+                if (!NativeMethods.IsPhysicalShiftDown() &&
+                    (!NativeMethods.IsKeyDown(NativeMethods.VK_SHIFT) || unchecked(nowTick - _physGenericShiftTick) >= genericMaxHoldMs))
+                {
+                    _physGenericShift = false;
+                }
+            }
+
+            ctrl = _physLCtrl || _physRCtrl || _physGenericCtrl;
+            alt = _physLAlt || _physRAlt || _physGenericAlt;
+            shift = _physLShift || _physRShift || _physGenericShift;
+            win = _physLWin || _physRWin;
+        }
+
+        private static bool IsValidGlobalHotkey(bool ctrl, bool alt, bool shift, bool win, int vk)
+        {
+            if (vk <= 0 || vk == NativeMethods.VK_ESCAPE) return false;
+            bool isStandalone = (vk == 0x2C) || (vk == 0x13) || (vk >= 0x70 && vk <= 0x87);
+            if (!isStandalone && !ctrl && !alt && !shift && !win) return false;
+            if (!isStandalone && shift && !ctrl && !alt && !win) return false;
+            return true;
+        }
+
+        private bool IsOwnedObsidianWindow(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero || !NativeMethods.IsWindow(hwnd)) return false;
+            uint pid;
+            string procName = NativeMethods.GetProcessNameForWindow(hwnd, out pid);
+            if (pid == 0) return false;
+            if (_parentPid > 0 && pid == (uint)_parentPid) return true;
+            return HelperUtils.IsObsidianProcess(pid, _obsidianPid, procName);
+        }
+
+        private bool IsFloatingCardHwnd(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero || _floatingCardHwnds.Count == 0) return false;
+            if (_floatingCardHwnds.Contains(hwnd.ToInt64())) return true;
+            IntPtr root = NativeMethods.GetAncestor(hwnd, NativeMethods.GA_ROOT);
+            return root != IntPtr.Zero && _floatingCardHwnds.Contains(root.ToInt64());
+        }
+
+        private long ResolveFloatingCardRootAtPoint(Point pt)
+        {
+            if (_floatingCardHwnds.Count == 0) return 0;
+            NativeMethods.POINT npt = new NativeMethods.POINT { X = pt.X, Y = pt.Y };
+            IntPtr hitHwnd = NativeMethods.WindowFromPoint(npt);
+            if (hitHwnd == IntPtr.Zero) return 0;
+            IntPtr rootHwnd = NativeMethods.GetAncestor(hitHwnd, NativeMethods.GA_ROOT);
+            long rootVal = rootHwnd != IntPtr.Zero ? rootHwnd.ToInt64() : 0;
+            return (rootVal != 0 && _floatingCardHwnds.Contains(rootVal)) ? rootVal : 0;
+        }
+
+        private bool IsFloatingLatchReleaseKey(uint vk)
+        {
+            if (_config.FloatingHotkeyVk > 0 && vk == (uint)_config.FloatingHotkeyVk) return true;
+            if (_config.FloatingHotkeyAlt && (vk == NativeMethods.VK_MENU || vk == NativeMethods.VK_LMENU || vk == NativeMethods.VK_RMENU)) return true;
+            if (_config.FloatingHotkeyCtrl && (vk == NativeMethods.VK_CONTROL || vk == NativeMethods.VK_LCONTROL || vk == NativeMethods.VK_RCONTROL)) return true;
+            if (_config.FloatingHotkeyShift && (vk == NativeMethods.VK_SHIFT || vk == NativeMethods.VK_LSHIFT || vk == NativeMethods.VK_RSHIFT)) return true;
+            if (_config.FloatingHotkeyWin && (vk == NativeMethods.VK_LWIN || vk == NativeMethods.VK_RWIN)) return true;
+            return false;
         }
 
         private bool IsOwnOverlayPoint(Point pt)
@@ -350,10 +592,10 @@ namespace SelectionHelper
                 // Paired interception for Alt + Right-Click to open compact screenshot toolbar over videos without triggering player menus.
                 if (msg == NativeMethods.WM_RBUTTONDOWN && _config.Enabled && _config.AltRightClickToolbarEnabled && !_previewMode && !_fgBlacklistedOrLocked)
                 {
-                    bool altDown = NativeMethods.IsKeyDown(NativeMethods.VK_MENU);
-                    bool ctrlDown = NativeMethods.IsKeyDown(NativeMethods.VK_CONTROL);
-                    bool shiftDown = NativeMethods.IsKeyDown(NativeMethods.VK_SHIFT);
-                    bool winDown = NativeMethods.IsKeyDown(NativeMethods.VK_LWIN) || NativeMethods.IsKeyDown(NativeMethods.VK_RWIN);
+                    bool altDown = NativeMethods.IsPhysicalAltDown();
+                    bool ctrlDown = NativeMethods.IsPhysicalCtrlDown();
+                    bool shiftDown = NativeMethods.IsPhysicalShiftDown();
+                    bool winDown = NativeMethods.IsPhysicalWinDown();
                     if (altDown && !ctrlDown && !shiftDown && !winDown)
                     {
                         NativeMethods.MSLLHOOKSTRUCT hsAlt = (NativeMethods.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(NativeMethods.MSLLHOOKSTRUCT));
@@ -387,41 +629,161 @@ namespace SelectionHelper
             if (nCode >= 0 && !_shuttingDown)
             {
                 int msg = wParam.ToInt32();
-                if (msg == NativeMethods.WM_KEYDOWN || msg == NativeMethods.WM_SYSKEYDOWN)
+                if (msg == NativeMethods.WM_KEYDOWN ||
+                    msg == NativeMethods.WM_SYSKEYDOWN ||
+                    msg == NativeMethods.WM_KEYUP ||
+                    msg == NativeMethods.WM_SYSKEYUP)
                 {
                     NativeMethods.KBDLLHOOKSTRUCT ks = (NativeMethods.KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(NativeMethods.KBDLLHOOKSTRUCT));
-
-                    if (_captureActive)
+                    // Ignore lower-IL injections and our own synthetic SendCtrlShortcut input while still supporting RDP/remote/OSK keyboards.
+                    if ((ks.flags & NativeMethods.LLKHF_LOWER_IL_INJECTED) != 0 ||
+                        ks.dwExtraInfo == NativeMethods.HelperSyntheticExtraInfo)
                     {
-                        if (ks.vkCode == NativeMethods.VK_ESCAPE || ks.vkCode == NativeMethods.VK_RETURN)
+                        return NativeMethods.CallNextHookEx(_kbdHook, nCode, wParam, lParam);
+                    }
+
+                    uint nowTick = unchecked((uint)Environment.TickCount);
+                    bool isUp = (msg == NativeMethods.WM_KEYUP || msg == NativeMethods.WM_SYSKEYUP || (ks.flags & NativeMethods.LLKHF_UP) != 0);
+                    UpdatePhysicalModifier(ks.vkCode, isUp, nowTick);
+                    bool isRepeatA = false;
+                    if (ks.vkCode == NativeMethods.VK_A)
+                    {
+                        if (isUp) _physADown = false;
+                        else { isRepeatA = _physADown; _physADown = true; }
+                    }
+
+                    if (isUp)
+                    {
+                        if (_floatingHotkeyLatched && IsFloatingLatchReleaseKey(ks.vkCode))
                         {
-                            uint vk = ks.vkCode;
-                            _uiCtx.Post(delegate
-                            {
-                                if (_captureOverlay != null && !_captureOverlay.IsDisposed)
-                                {
-                                    _captureOverlay.HandleExternalKey(vk);
-                                }
-                            }, null);
-                            return new IntPtr(1);
+                            _floatingHotkeyLatched = false;
                         }
                         return NativeMethods.CallNextHookEx(_kbdHook, nCode, wParam, lParam);
                     }
 
-                    if (ks.vkCode == NativeMethods.VK_ESCAPE)
+                    if (!isUp && (msg == NativeMethods.WM_KEYDOWN || msg == NativeMethods.WM_SYSKEYDOWN))
                     {
-                        _uiCtx.Post(delegate { DismissAll("esc-key"); }, null);
-                    }
-                    else if (_config.Enabled && !_hotkeyPaused && !_previewMode && !_fgBlacklistedOrLocked)
-                    {
-                        bool matchShotVk = _config.ScreenshotHotkeyVk > 0 && ks.vkCode == (uint)_config.ScreenshotHotkeyVk;
-                        bool matchTransVk = _config.ScreenshotTranslateHotkeyVk > 0 && ks.vkCode == (uint)_config.ScreenshotTranslateHotkeyVk;
-                        if (matchShotVk || matchTransVk)
+                        if (_captureActive)
                         {
-                            bool ctrl = NativeMethods.IsKeyDown(NativeMethods.VK_CONTROL);
-                            bool alt = NativeMethods.IsKeyDown(NativeMethods.VK_MENU);
-                            bool shift = NativeMethods.IsKeyDown(NativeMethods.VK_SHIFT);
-                            bool win = NativeMethods.IsKeyDown(NativeMethods.VK_LWIN) || NativeMethods.IsKeyDown(NativeMethods.VK_RWIN);
+                            if (ks.vkCode == NativeMethods.VK_ESCAPE || ks.vkCode == NativeMethods.VK_RETURN)
+                            {
+                                uint vk = ks.vkCode;
+                                _uiCtx.Post(delegate
+                                {
+                                    if (_captureOverlay != null && !_captureOverlay.IsDisposed)
+                                    {
+                                        _captureOverlay.HandleExternalKey(vk);
+                                    }
+                                }, null);
+                                return new IntPtr(1);
+                            }
+                            return NativeMethods.CallNextHookEx(_kbdHook, nCode, wParam, lParam);
+                        }
+
+                        if (_config.Enabled &&
+                            _config.FloatingHotkeyEnabled &&
+                            !_hotkeyPaused &&
+                            !_previewMode &&
+                            _config.FloatingHotkeyVk > 0 &&
+                            ks.vkCode == (uint)_config.FloatingHotkeyVk &&
+                            IsValidGlobalHotkey(
+                                _config.FloatingHotkeyCtrl,
+                                _config.FloatingHotkeyAlt,
+                                _config.FloatingHotkeyShift,
+                                _config.FloatingHotkeyWin,
+                                _config.FloatingHotkeyVk))
+                        {
+                            bool fCtrl, fAlt, fShift, fWin;
+                            ResolvePhysicalHookModifiers(nowTick, out fCtrl, out fAlt, out fShift, out fWin);
+                            if (fCtrl == _config.FloatingHotkeyCtrl &&
+                                fAlt == _config.FloatingHotkeyAlt &&
+                                fShift == _config.FloatingHotkeyShift &&
+                                fWin == _config.FloatingHotkeyWin)
+                            {
+                                if (_floatingHotkeyLatched)
+                                {
+                                    return new IntPtr(1);
+                                }
+                                IntPtr curFg = NativeMethods.GetForegroundWindow();
+                                bool fgIsCard = IsFloatingCardHwnd(curFg);
+                                if (!fgIsCard)
+                                {
+                                    if (_fgBlacklistedOrLocked)
+                                    {
+                                        return NativeMethods.CallNextHookEx(_kbdHook, nCode, wParam, lParam);
+                                    }
+                                    string fgProc = NativeMethods.GetProcessNameForWindow(curFg);
+                                    if (!string.IsNullOrEmpty(fgProc) &&
+                                        (_config.Blacklist.Contains(fgProc) || _config.FloatingBypassProcesses.Contains(fgProc)))
+                                    {
+                                        return NativeMethods.CallNextHookEx(_kbdHook, nCode, wParam, lParam);
+                                    }
+                                }
+
+                                _floatingHotkeyLatched = true;
+                                if (_config.FloatingHotkeyAlt)
+                                {
+                                    NativeMethods.SuppressAltMenuActivation();
+                                }
+                                IntPtr capturedFg = curFg;
+                                uint capturedTick = nowTick;
+                                _uiCtx.Post(delegate { EmitFloatingHotkeyFired(capturedFg, capturedTick); }, null);
+                                return new IntPtr(1);
+                            }
+                        }
+
+                        if (_floatingCardHwnds.Count > 0)
+                        {
+                            bool isPlus = (ks.vkCode == NativeMethods.VK_OEM_PLUS || ks.vkCode == NativeMethods.VK_ADD);
+                            bool isMinus = (ks.vkCode == NativeMethods.VK_OEM_MINUS || ks.vkCode == NativeMethods.VK_SUBTRACT);
+                            bool isZero = (ks.vkCode == NativeMethods.VK_0 || ks.vkCode == NativeMethods.VK_NUMPAD0);
+                            if (isPlus || isMinus || isZero)
+                            {
+                                bool zCtrl, zAlt, zShift, zWin;
+                                ResolvePhysicalHookModifiers(nowTick, out zCtrl, out zAlt, out zShift, out zWin);
+                                if (zCtrl && !zAlt && !zWin && !(isZero && zShift))
+                                {
+                                    long cardHwnd = ResolveFloatingCardRootAtPoint(Cursor.Position);
+                                    if (cardHwnd != 0)
+                                    {
+                                        int zoomDelta = isPlus ? 10 : (isMinus ? -10 : 0);
+                                        _uiCtx.Post(delegate { EmitFloatingCardZoom(cardHwnd, zoomDelta); }, null);
+                                        return new IntPtr(1);
+                                    }
+                                }
+                            }
+                        }
+
+                        if (ks.vkCode == NativeMethods.VK_ESCAPE)
+                        {
+                            _uiCtx.Post(delegate
+                            {
+                                _gestureTimer.Stop();
+                                _queuedGesture = null;
+                                DismissAll("esc-key");
+                            }, null);
+                        }
+                        else if (_config.Enabled && !_hotkeyPaused && !_previewMode && !_fgBlacklistedOrLocked)
+                        {
+                            bool ctrl, alt, shift, win;
+                            ResolvePhysicalHookModifiers(nowTick, out ctrl, out alt, out shift, out win);
+
+                            bool matchShotVk = _config.ScreenshotHotkeyVk > 0 &&
+                                ks.vkCode == (uint)_config.ScreenshotHotkeyVk &&
+                                IsValidGlobalHotkey(
+                                    _config.ScreenshotHotkeyCtrl,
+                                    _config.ScreenshotHotkeyAlt,
+                                    _config.ScreenshotHotkeyShift,
+                                    _config.ScreenshotHotkeyWin,
+                                    _config.ScreenshotHotkeyVk);
+                            bool matchTransVk = _config.ScreenshotTranslateHotkeyVk > 0 &&
+                                ks.vkCode == (uint)_config.ScreenshotTranslateHotkeyVk &&
+                                IsValidGlobalHotkey(
+                                    _config.ScreenshotTranslateHotkeyCtrl,
+                                    _config.ScreenshotTranslateHotkeyAlt,
+                                    _config.ScreenshotTranslateHotkeyShift,
+                                    _config.ScreenshotTranslateHotkeyWin,
+                                    _config.ScreenshotTranslateHotkeyVk);
 
                             if (matchShotVk &&
                                 ctrl == _config.ScreenshotHotkeyCtrl &&
@@ -452,11 +814,37 @@ namespace SelectionHelper
                                 }
                                 return new IntPtr(1);
                             }
+
+                            if (_config.SelectAllToolbarEnabled && ks.vkCode == NativeMethods.VK_A && ctrl && !alt && !shift && !win)
+                            {
+                                if (!isRepeatA)
+                                {
+                                    _uiCtx.Post(delegate { ScheduleSelectAllProbe(85); }, null);
+                                }
+                            }
+                            else if (!NativeMethods.IsIgnorableNonTypingVk(ks.vkCode))
+                            {
+                                _uiCtx.Post(delegate { HandleNonSelectAllTypingKeyOnUi(); }, null);
+                            }
                         }
                     }
                 }
             }
             return NativeMethods.CallNextHookEx(_kbdHook, nCode, wParam, lParam);
+        }
+
+        private void HandleNonSelectAllTypingKeyOnUi()
+        {
+            Interlocked.Increment(ref _selectAllSeq);
+            if (_queuedGesture != null && string.Equals(_queuedGesture.Trigger, "select_all", StringComparison.Ordinal))
+            {
+                _gestureTimer.Stop();
+                _queuedGesture = null;
+            }
+            if (!_previewMode && _pill.Visible && !_card.Visible && _pill.DisplayMode == PillDisplayMode.SelectAllCompact)
+            {
+                DismissPillAndTokenIfNoCard();
+            }
         }
 
         private void HandleMouseEventOnUi(int msg, Point pt, uint now, bool isIBeam)
@@ -503,6 +891,7 @@ namespace SelectionHelper
                 }
 
                 // Cancel any pending debounce from an earlier click (e.g. turning a double-click into a triple-click).
+                Interlocked.Increment(ref _selectAllSeq);
                 _gestureTimer.Stop();
 
                 // Clicking outside dismisses existing overlays (except during Settings live-preview so sliders can resize live).
@@ -599,6 +988,28 @@ namespace SelectionHelper
             _gestureTimer.Start();
         }
 
+        private void ScheduleSelectAllProbe(int delayMs)
+        {
+            if (_shuttingDown || !_config.Enabled || !_config.SelectAllToolbarEnabled || _previewMode || _captureActive) return;
+            IntPtr fgHwnd = NativeMethods.GetForegroundWindow();
+            if (fgHwnd == IntPtr.Zero || fgHwnd == _pill.Handle || fgHwnd == _card.Handle || IsFloatingCardHwnd(fgHwnd)) return;
+            Point cur = Cursor.Position;
+            int seq = Interlocked.Increment(ref _selectAllSeq);
+            PendingGesture g = new PendingGesture();
+            g.DownPt = cur;
+            g.UpPt = cur;
+            g.HadIBeam = false;
+            g.WindowMovedOrResized = false;
+            g.DownFgHwnd = fgHwnd;
+            g.DownFgRect = Rectangle.Empty;
+            g.Trigger = "select_all";
+            g.SelectAllSeq = seq;
+            _queuedGesture = g;
+            _gestureTimer.Stop();
+            _gestureTimer.Interval = delayMs;
+            _gestureTimer.Start();
+        }
+
         private void OnGestureTimerTick(object sender, EventArgs e)
         {
             _gestureTimer.Stop();
@@ -606,15 +1017,35 @@ namespace SelectionHelper
             _queuedGesture = null;
             if (g == null || !_config.Enabled || _previewMode || _shuttingDown) return;
 
+            bool isSelectAll = string.Equals(g.Trigger, "select_all", StringComparison.Ordinal);
+            if (isSelectAll && (!_config.SelectAllToolbarEnabled || g.SelectAllSeq != Interlocked.CompareExchange(ref _selectAllSeq, 0, 0))) return;
             IntPtr fgHwnd = NativeMethods.GetForegroundWindow();
             IntPtr hoverHwnd = _pill.HoverPopupHandle;
             if (fgHwnd == IntPtr.Zero || fgHwnd == _pill.Handle || fgHwnd == _card.Handle || (hoverHwnd != IntPtr.Zero && fgHwnd == hoverHwnd)) return;
+            if (isSelectAll && fgHwnd != g.DownFgHwnd) return;
             uint fgPid;
             string procName = NativeMethods.GetProcessNameForWindow(fgHwnd, out fgPid);
+
+            bool movedOrResized = g.WindowMovedOrResized;
+            Rectangle curFgRect;
+            if (!movedOrResized && g.DownFgHwnd == fgHwnd && !g.DownFgRect.IsEmpty && NativeMethods.TryGetWindowRect(fgHwnd, out curFgRect))
+            {
+                movedOrResized = !curFgRect.Equals(g.DownFgRect);
+            }
+            if (!isSelectAll && movedOrResized)
+            {
+                EmitDiagnostic("rejected", "window-moved-or-resized", procName, g.Trigger, "obsidian", "unknown");
+                return;
+            }
 
             // If selection happened inside Obsidian itself, ask the Obsidian plugin directly for exact native selection & editability!
             if (HelperUtils.IsObsidianProcess(fgPid, _obsidianPid, procName))
             {
+                bool isFloatingCard = IsFloatingCardHwnd(fgHwnd);
+                if (isFloatingCard && isSelectAll)
+                {
+                    return;
+                }
                 if (NativeMethods.IsWorkstationLocked())
                 {
                     EmitDiagnostic("rejected", "workstation-locked", procName, g.Trigger, "obsidian", "unknown");
@@ -625,6 +1056,15 @@ namespace SelectionHelper
                     EmitDiagnostic("rejected", "rejected:blacklist", procName, g.Trigger, "obsidian", "unknown");
                     return;
                 }
+                if (isSelectAll)
+                {
+                    uint tickNow = unchecked((uint)Environment.TickCount);
+                    if (_lastObsidianProbeTick != 0 && unchecked(tickNow - _lastObsidianProbeTick) < 220u)
+                    {
+                        return;
+                    }
+                    _lastObsidianProbeTick = tickNow == 0 ? 1u : tickNow;
+                }
                 string probeId = Guid.NewGuid().ToString("N");
                 PendingObsidianProbe pending = new PendingObsidianProbe();
                 pending.ProbeId = probeId;
@@ -632,6 +1072,8 @@ namespace SelectionHelper
                 pending.Pid = fgPid;
                 pending.Trigger = g.Trigger;
                 pending.UpPt = g.UpPt;
+                pending.SelectAllSeq = g.SelectAllSeq;
+                pending.IsFloatingCard = isFloatingCard;
                 pending.CreatedUtc = DateTime.UtcNow;
                 lock (_probeLock)
                 {
@@ -644,24 +1086,23 @@ namespace SelectionHelper
                 msg["x"] = g.UpPt.X;
                 msg["y"] = g.UpPt.Y;
                 msg["hwnd"] = FormatHwnd(fgHwnd);
+                msg["isFloatingCard"] = isFloatingCard;
+                msg["hwndNum"] = fgHwnd.ToInt64();
                 Emit(msg);
                 return;
             }
 
-            bool movedOrResized = g.WindowMovedOrResized;
-            Rectangle curFgRect;
-            if (!movedOrResized && g.DownFgHwnd == fgHwnd && !g.DownFgRect.IsEmpty && NativeMethods.TryGetWindowRect(fgHwnd, out curFgRect))
-            {
-                movedOrResized = !curFgRect.Equals(g.DownFgRect);
-            }
-
             // Probe external app off the UI thread so slow UIA trees never freeze UI responsiveness.
+            int expectedSelectAllSeq = g.SelectAllSeq;
             ThreadPool.QueueUserWorkItem(delegate
             {
-                ProbeOutcome outcome = _engine.ProbeOffer(_config, fgHwnd, fgPid, procName, g.DownPt, g.UpPt, g.HadIBeam, movedOrResized, g.Trigger);
+                ProbeOutcome outcome = isSelectAll
+                    ? _engine.ProbeSelectAllOffer(_config, fgHwnd, fgPid, procName)
+                    : _engine.ProbeOffer(_config, fgHwnd, fgPid, procName, g.DownPt, g.UpPt, g.HadIBeam, movedOrResized, g.Trigger);
                 _uiCtx.Post(delegate
                 {
                     if (_shuttingDown || !_config.Enabled) return;
+                    if (isSelectAll && (!_config.SelectAllToolbarEnabled || expectedSelectAllSeq != Interlocked.CompareExchange(ref _selectAllSeq, 0, 0))) return;
                     if (!outcome.Offered)
                     {
                         EmitDiagnostic("rejected", outcome.Reason, outcome.ProcessName, g.Trigger, outcome.Strategy, outcome.Editability);
@@ -678,12 +1119,15 @@ namespace SelectionHelper
             });
         }
 
-        private void PresentOffer(ProbeOutcome outcome, string trigger, bool isObsidian, Point downPt, Point upPt)
+        private void PresentOffer(ProbeOutcome outcome, string trigger, bool isObsidian, Point downPt, Point upPt, bool isFloatingCard = false)
         {
             DisposeScreenshotSession();
-            SelectionToken tok = _engine.IssueToken(outcome, trigger, isObsidian, downPt, upPt);
+            SelectionToken tok = _engine.IssueToken(outcome, trigger, isObsidian, downPt, upPt, isFloatingCard);
             _overlaySourceHwnd = tok.Hwnd;
-            _pill.ShowForOffer(tok.TokenId, tok.AnchorRect);
+            PillDisplayMode mode = string.Equals(trigger, "select_all", StringComparison.Ordinal)
+                ? PillDisplayMode.SelectAllCompact
+                : PillDisplayMode.Standard;
+            _pill.ShowForOffer(tok.TokenId, tok.AnchorRect, mode);
             EmitOffer(tok);
             EmitDiagnostic("offer", "offered", tok.ProcessName, tok.Trigger, tok.Strategy, tok.Editability);
         }
@@ -720,6 +1164,69 @@ namespace SelectionHelper
             }
         }
 
+        private void HandleObsidianGestureCommand(Dictionary<string, object> cmd)
+        {
+            if (_shuttingDown || !_config.Enabled || _previewMode || _captureActive) return;
+            string trigger = HelperUtils.GetString(cmd, "trigger", "drag");
+            if (!string.Equals(trigger, "select_all", StringComparison.Ordinal)) return;
+            if (!_config.SelectAllToolbarEnabled) return;
+
+            uint tickNow = unchecked((uint)Environment.TickCount);
+            if (_lastObsidianProbeTick != 0 && unchecked(tickNow - _lastObsidianProbeTick) < 220u)
+            {
+                return;
+            }
+
+            IntPtr fgHwnd = NativeMethods.GetForegroundWindow();
+            if (fgHwnd == IntPtr.Zero || fgHwnd == _pill.Handle || fgHwnd == _card.Handle) return;
+            if (IsFloatingCardHwnd(fgHwnd) && string.Equals(trigger, "select_all", StringComparison.Ordinal)) return;
+            uint fgPid;
+            string procName = NativeMethods.GetProcessNameForWindow(fgHwnd, out fgPid);
+            if (!HelperUtils.IsObsidianProcess(fgPid, _obsidianPid, procName)) return;
+
+            if (NativeMethods.IsWorkstationLocked())
+            {
+                EmitDiagnostic("rejected", "workstation-locked", procName, trigger, "obsidian", "unknown");
+                return;
+            }
+            if (SelectionEngine.IsBlacklisted(_config, procName))
+            {
+                EmitDiagnostic("rejected", "rejected:blacklist", procName, trigger, "obsidian", "unknown");
+                return;
+            }
+
+            if (_queuedGesture != null && string.Equals(_queuedGesture.Trigger, "select_all", StringComparison.Ordinal))
+            {
+                _queuedGesture = null;
+                _gestureTimer.Stop();
+            }
+            _lastObsidianProbeTick = tickNow == 0 ? 1u : tickNow;
+
+            int x = HelperUtils.GetInt(cmd, "x", Cursor.Position.X);
+            int y = HelperUtils.GetInt(cmd, "y", Cursor.Position.Y);
+            string probeId = Guid.NewGuid().ToString("N");
+            PendingObsidianProbe pending = new PendingObsidianProbe();
+            pending.ProbeId = probeId;
+            pending.Hwnd = fgHwnd;
+            pending.Pid = fgPid;
+            pending.Trigger = trigger;
+            pending.UpPt = new Point(x, y);
+            pending.SelectAllSeq = Interlocked.CompareExchange(ref _selectAllSeq, 0, 0);
+            pending.CreatedUtc = DateTime.UtcNow;
+            lock (_probeLock)
+            {
+                _pendingObsidianProbes[probeId] = pending;
+            }
+            Dictionary<string, object> msg = new Dictionary<string, object>();
+            msg["type"] = "obsidian_probe";
+            msg["probeId"] = probeId;
+            msg["trigger"] = trigger;
+            msg["x"] = x;
+            msg["y"] = y;
+            msg["hwnd"] = FormatHwnd(fgHwnd);
+            Emit(msg);
+        }
+
         private void HandleObsidianProbeResult(Dictionary<string, object> cmd)
         {
             string probeId = HelperUtils.GetString(cmd, "probeId", "");
@@ -733,6 +1240,8 @@ namespace SelectionHelper
             }
             if (pending == null) return;
             if ((DateTime.UtcNow - pending.CreatedUtc).TotalSeconds > 2) return;
+            bool isSelectAllProbe = string.Equals(pending.Trigger, "select_all", StringComparison.Ordinal);
+            if (isSelectAllProbe && (!_config.SelectAllToolbarEnabled || pending.SelectAllSeq != Interlocked.CompareExchange(ref _selectAllSeq, 0, 0))) return;
 
             bool isPassword = HelperUtils.GetBool(cmd, "isPassword", false);
             if (isPassword)
@@ -755,6 +1264,34 @@ namespace SelectionHelper
             }
 
             bool isEditable = HelperUtils.GetBool(cmd, "isEditable", false);
+            if (isSelectAllProbe && !isEditable)
+            {
+                EmitDiagnostic("rejected", "rejected:not-editable", "obsidian", pending.Trigger, "obsidian", "readonly");
+                return;
+            }
+
+            Rectangle anchorRect = new Rectangle(pending.UpPt.X, pending.UpPt.Y, 4, 20);
+            object rawAnchor;
+            if (isSelectAllProbe && cmd.TryGetValue("anchor", out rawAnchor))
+            {
+                Dictionary<string, object> anchorDict = rawAnchor as Dictionary<string, object>;
+                if (anchorDict != null)
+                {
+                    int cx = HelperUtils.GetInt(anchorDict, "clientX", 0);
+                    int cy = HelperUtils.GetInt(anchorDict, "clientY", 0);
+                    int cw = HelperUtils.GetInt(anchorDict, "clientW", 0);
+                    int ch = HelperUtils.GetInt(anchorDict, "clientH", 0);
+                    if (cw > 0 && ch > 0)
+                    {
+                        NativeMethods.POINT pt = new NativeMethods.POINT { X = cx, Y = cy };
+                        if (NativeMethods.ClientToScreen(pending.Hwnd, ref pt))
+                        {
+                            anchorRect = new Rectangle(pt.X, pt.Y, cw, Math.Min(ch, 36));
+                        }
+                    }
+                }
+            }
+
             ProbeOutcome outcome = new ProbeOutcome();
             outcome.Offered = true;
             outcome.Reason = "offered";
@@ -763,9 +1300,9 @@ namespace SelectionHelper
             outcome.ProcessName = "obsidian";
             outcome.Strategy = "obsidian";
             outcome.Editability = isEditable ? "editable" : "readonly";
-            outcome.AnchorRect = new Rectangle(pending.UpPt.X, pending.UpPt.Y, 4, 20);
+            outcome.AnchorRect = anchorRect;
 
-            PresentOffer(outcome, pending.Trigger, true, pending.UpPt, pending.UpPt);
+            PresentOffer(outcome, pending.Trigger, true, pending.UpPt, pending.UpPt, pending.IsFloatingCard);
         }
 
         private void HandlePillAction(string tokenId, string action)
@@ -836,7 +1373,7 @@ namespace SelectionHelper
                 {
                     _pill.Hide();
                 }
-                EmitActionClicked(validated.TokenId, action, "", "obsidian", validated.Hwnd, validated.Editability, "obsidian", true);
+                EmitActionClicked(validated.TokenId, action, "", "obsidian", validated.Hwnd, validated.Editability, "obsidian", true, validated.IsFloatingCard);
                 if (!string.Equals(action, "copy", StringComparison.Ordinal))
                 {
                     EmitDiagnostic("action", "clicked:" + action, "obsidian", validated.Trigger, "obsidian", validated.Editability);
@@ -910,6 +1447,25 @@ namespace SelectionHelper
 
             if (tok.IsObsidian)
             {
+                if (NativeMethods.IsWorkstationLocked())
+                {
+                    _engine.EndReplace(tokenId, false);
+                    _card.ShowReplaceError("workstation-locked");
+                    return;
+                }
+                IntPtr fg = NativeMethods.GetForegroundWindow();
+                IntPtr menuHwnd = _card.SpeakMenuHandle;
+                bool fgMatches = fg != IntPtr.Zero &&
+                                 (fg == tok.Hwnd ||
+                                  fg == _card.Handle ||
+                                  (menuHwnd != IntPtr.Zero && fg == menuHwnd));
+                if (!fgMatches)
+                {
+                    _engine.EndReplace(tokenId, false);
+                    _card.ShowReplaceError("source-window-changed");
+                    EmitDiagnostic("replace", "source-window-changed", "obsidian", tok.Trigger, tok.Strategy, tok.Editability);
+                    return;
+                }
                 Dictionary<string, object> msg = new Dictionary<string, object>();
                 msg["type"] = "replace_obsidian";
                 msg["token"] = tokenId;
@@ -953,6 +1509,7 @@ namespace SelectionHelper
             IntPtr fg = NativeMethods.GetForegroundWindow();
             if (locked)
             {
+                ResetPhysicalModifiers();
                 _fgBlacklistedOrLocked = true;
             }
             else if (fg != _lastCheckedFgHwnd)
@@ -1161,7 +1718,7 @@ namespace SelectionHelper
                 // Cancel keeps previously open Floating Toolbar open.
                 _pill.RestoreSnapshot(pillSnap);
                 // For contextless toolbar (no text token bound to a specific HWND), re-anchor focus tracking to current live foreground.
-                if (pillSnap != null && pillSnap.Contextless)
+                if (pillSnap != null && pillSnap.DisplayMode == PillDisplayMode.Contextless)
                 {
                     _overlaySourceHwnd = NativeMethods.GetForegroundWindow();
                 }
@@ -1642,6 +2199,7 @@ namespace SelectionHelper
 
         private void DismissAll(string reason)
         {
+            Interlocked.Increment(ref _selectAllSeq);
             _previewMode = false;
             _copyInFlightToken = "";
             _draggedCardToken = "";
@@ -1872,6 +2430,9 @@ namespace SelectionHelper
                 case "obsidian_probe_result":
                     HandleObsidianProbeResult(cmd);
                     break;
+                case "obsidian_gesture":
+                    HandleObsidianGestureCommand(cmd);
+                    break;
                 case "translation_start":
                     HandleTranslationStart(cmd);
                     break;
@@ -1889,6 +2450,16 @@ namespace SelectionHelper
                     break;
                 case "pause_hotkey":
                     _hotkeyPaused = HelperUtils.GetBool(cmd, "paused", false);
+                    _floatingHotkeyLatched = false;
+                    break;
+                case "sync_card_hwnds":
+                    RebuildFloatingCardHwnds(cmd.ContainsKey("hwnds") ? cmd["hwnds"] : null);
+                    break;
+                case "focus_hwnd":
+                    HandleFocusHwndCommand(cmd);
+                    break;
+                case "set_topmost":
+                    HandleSetTopmostCommand(cmd);
                     break;
                 case "pick_folder":
                     HandlePickFolderCommand(cmd);
@@ -2159,6 +2730,11 @@ namespace SelectionHelper
             _config.Enabled = HelperUtils.GetBool(cmd, "enabled", _config.Enabled);
             _config.DragEnabled = HelperUtils.GetBool(cmd, "dragEnabled", _config.DragEnabled);
             _config.DblClickEnabled = HelperUtils.GetBool(cmd, "dblClickEnabled", _config.DblClickEnabled);
+            _config.SelectAllToolbarEnabled = HelperUtils.GetBool(cmd, "selectAllToolbarEnabled", _config.SelectAllToolbarEnabled);
+            if (!_config.SelectAllToolbarEnabled)
+            {
+                Interlocked.Increment(ref _selectAllSeq);
+            }
             _config.CompatFallbackEnabled = HelperUtils.GetBool(cmd, "compatFallbackEnabled", _config.CompatFallbackEnabled);
             _config.TtsVoice = HelperUtils.GetString(cmd, "ttsVoice", _config.TtsVoice);
             _config.TtsRate = HelperUtils.GetInt(cmd, "ttsRate", _config.TtsRate);
@@ -2193,6 +2769,20 @@ namespace SelectionHelper
             _config.ScreenshotHotkeyShift = HelperUtils.GetBool(cmd, "screenshotHotkeyShift", _config.ScreenshotHotkeyShift);
             _config.ScreenshotHotkeyWin = HelperUtils.GetBool(cmd, "screenshotHotkeyWin", _config.ScreenshotHotkeyWin);
             _config.ScreenshotHotkeyVk = HelperUtils.GetInt(cmd, "screenshotHotkeyVk", _config.ScreenshotHotkeyVk);
+            if (!IsValidGlobalHotkey(
+                _config.ScreenshotHotkeyCtrl,
+                _config.ScreenshotHotkeyAlt,
+                _config.ScreenshotHotkeyShift,
+                _config.ScreenshotHotkeyWin,
+                _config.ScreenshotHotkeyVk))
+            {
+                _config.ScreenshotHotkey = "Ctrl+Shift+A";
+                _config.ScreenshotHotkeyCtrl = true;
+                _config.ScreenshotHotkeyAlt = false;
+                _config.ScreenshotHotkeyShift = true;
+                _config.ScreenshotHotkeyWin = false;
+                _config.ScreenshotHotkeyVk = 0x41;
+            }
             _config.ScreenshotHotkeyDirectCapture = HelperUtils.GetBool(cmd, "screenshotHotkeyDirectCapture", _config.ScreenshotHotkeyDirectCapture);
             _config.ScreenshotTranslateEngine = HelperUtils.GetString(cmd, "screenshotTranslateEngine", _config.ScreenshotTranslateEngine);
             _config.ScreenshotOcrLanguage = HelperUtils.GetString(cmd, "screenshotOcrLanguage", _config.ScreenshotOcrLanguage);
@@ -2203,9 +2793,39 @@ namespace SelectionHelper
             _config.ScreenshotTranslateHotkeyShift = HelperUtils.GetBool(cmd, "screenshotTranslateHotkeyShift", _config.ScreenshotTranslateHotkeyShift);
             _config.ScreenshotTranslateHotkeyWin = HelperUtils.GetBool(cmd, "screenshotTranslateHotkeyWin", _config.ScreenshotTranslateHotkeyWin);
             _config.ScreenshotTranslateHotkeyVk = HelperUtils.GetInt(cmd, "screenshotTranslateHotkeyVk", _config.ScreenshotTranslateHotkeyVk);
+            if (!IsValidGlobalHotkey(
+                _config.ScreenshotTranslateHotkeyCtrl,
+                _config.ScreenshotTranslateHotkeyAlt,
+                _config.ScreenshotTranslateHotkeyShift,
+                _config.ScreenshotTranslateHotkeyWin,
+                _config.ScreenshotTranslateHotkeyVk))
+            {
+                _config.ScreenshotTranslateHotkeyVk = 0;
+            }
             _config.PrimaryTargetLanguage = HelperUtils.GetString(cmd, "primaryTargetLanguage", _config.PrimaryTargetLanguage);
             _config.SecondaryTargetLanguage = HelperUtils.GetString(cmd, "secondaryTargetLanguage", _config.SecondaryTargetLanguage);
             _config.AltRightClickToolbarEnabled = HelperUtils.GetBool(cmd, "altRightClickToolbarEnabled", _config.AltRightClickToolbarEnabled);
+            _config.FloatingHotkeyEnabled = HelperUtils.GetBool(cmd, "floatingHotkeyEnabled", _config.FloatingHotkeyEnabled);
+            _config.FloatingHotkey = HelperUtils.GetString(cmd, "floatingHotkey", _config.FloatingHotkey);
+            _config.FloatingHotkeyCtrl = HelperUtils.GetBool(cmd, "floatingHotkeyCtrl", _config.FloatingHotkeyCtrl);
+            _config.FloatingHotkeyAlt = HelperUtils.GetBool(cmd, "floatingHotkeyAlt", _config.FloatingHotkeyAlt);
+            _config.FloatingHotkeyShift = HelperUtils.GetBool(cmd, "floatingHotkeyShift", _config.FloatingHotkeyShift);
+            _config.FloatingHotkeyWin = HelperUtils.GetBool(cmd, "floatingHotkeyWin", _config.FloatingHotkeyWin);
+            _config.FloatingHotkeyVk = HelperUtils.GetInt(cmd, "floatingHotkeyVk", _config.FloatingHotkeyVk);
+            if (!IsValidGlobalHotkey(
+                _config.FloatingHotkeyCtrl,
+                _config.FloatingHotkeyAlt,
+                _config.FloatingHotkeyShift,
+                _config.FloatingHotkeyWin,
+                _config.FloatingHotkeyVk))
+            {
+                _config.FloatingHotkeyVk = 0;
+            }
+            _floatingHotkeyLatched = false;
+            if (cmd.ContainsKey("floatingBypassProcesses"))
+            {
+                ReplaceNormalizedProcessSet(_config.FloatingBypassProcesses, cmd["floatingBypassProcesses"]);
+            }
             _config.Theme = HelperUtils.GetString(cmd, "theme", _config.Theme);
             _config.SkinId = HelperUtils.GetString(cmd, "skinId", "default");
             Dictionary<string, object> skinPaletteDict = null;
@@ -2261,6 +2881,121 @@ namespace SelectionHelper
                 if (v.EndsWith(".exe")) v = v.Substring(0, v.Length - 4);
                 if (v.Length > 0) target.Add(v);
             }
+        }
+
+        private void RebuildFloatingCardHwnds(object rawValue)
+        {
+            _floatingCardHwnds.Clear();
+            if (rawValue == null || rawValue is string) return;
+            System.Collections.IEnumerable seq = rawValue as System.Collections.IEnumerable;
+            if (seq == null) return;
+            foreach (object item in seq)
+            {
+                long val;
+                if (TryParseHwndLong(item, out val) && val != 0 && IsOwnedObsidianWindow(new IntPtr(val)))
+                {
+                    _floatingCardHwnds.Add(val);
+                }
+            }
+        }
+
+        private void HandleFocusHwndCommand(Dictionary<string, object> cmd)
+        {
+            long hwndVal = GetLongFromCmd(cmd, "hwnd", 0);
+            if (hwndVal == 0) return;
+            IntPtr targetHwnd = new IntPtr(hwndVal);
+            if (!IsOwnedObsidianWindow(targetHwnd)) return;
+            bool? topmost = null;
+            if (cmd.ContainsKey("topmost") && cmd["topmost"] != null)
+            {
+                topmost = HelperUtils.GetBool(cmd, "topmost", false);
+            }
+            NativeMethods.FocusWindowRobust(targetHwnd, topmost);
+        }
+
+        private void HandleSetTopmostCommand(Dictionary<string, object> cmd)
+        {
+            long hwndVal = GetLongFromCmd(cmd, "hwnd", 0);
+            if (hwndVal == 0) return;
+            IntPtr targetHwnd = new IntPtr(hwndVal);
+            if (!IsOwnedObsidianWindow(targetHwnd)) return;
+            bool topmost = HelperUtils.GetBool(cmd, "topmost", false);
+            NativeMethods.SetWindowPos(
+                targetHwnd,
+                topmost ? NativeMethods.HWND_TOPMOST : NativeMethods.HWND_NOTOPMOST,
+                0, 0, 0, 0,
+                NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+        }
+
+        private static bool TryParseHwndLong(object raw, out long val)
+        {
+            val = 0;
+            if (raw == null) return false;
+            if (raw is double)
+            {
+                double d = (double)raw;
+                if (double.IsNaN(d) || double.IsInfinity(d)) return false;
+            }
+            else if (raw is float)
+            {
+                float f = (float)raw;
+                if (float.IsNaN(f) || float.IsInfinity(f)) return false;
+            }
+            try
+            {
+                val = Convert.ToInt64(raw);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static long GetLongFromCmd(Dictionary<string, object> cmd, string key, long fallback)
+        {
+            object raw;
+            long val;
+            if (cmd != null && cmd.TryGetValue(key, out raw) && TryParseHwndLong(raw, out val))
+            {
+                return val;
+            }
+            return fallback;
+        }
+
+        private void EmitFloatingHotkeyFired(IntPtr fgHwnd, uint tick)
+        {
+            if (_shuttingDown) return;
+            if (_pill.Visible)
+            {
+                DismissPillAndTokenIfNoCard();
+            }
+            string fgProc = fgHwnd != IntPtr.Zero ? NativeMethods.GetProcessNameForWindow(fgHwnd) : "";
+            bool clipboardExcluded =
+                (_fmtExcludeMonitor != 0 && NativeMethods.IsClipboardFormatAvailable(_fmtExcludeMonitor)) ||
+                (_fmtViewerIgnore != 0 && NativeMethods.IsClipboardFormatAvailable(_fmtViewerIgnore));
+            bool hasRichFormat =
+                (_fmtHtml != 0 && NativeMethods.IsClipboardFormatAvailable(_fmtHtml)) ||
+                (_fmtRtf != 0 && NativeMethods.IsClipboardFormatAvailable(_fmtRtf));
+
+            Dictionary<string, object> msg = new Dictionary<string, object>();
+            msg["type"] = "floating_hotkey_fired";
+            msg["fgProcess"] = fgProc ?? "";
+            msg["fgHwnd"] = fgHwnd.ToInt64();
+            msg["clipboardExcluded"] = clipboardExcluded;
+            msg["hasRichFormat"] = hasRichFormat;
+            msg["tick"] = tick;
+            Emit(msg);
+        }
+
+        private void EmitFloatingCardZoom(long hwnd, int delta)
+        {
+            if (_shuttingDown) return;
+            Dictionary<string, object> msg = new Dictionary<string, object>();
+            msg["type"] = "floating_card_zoom";
+            msg["hwnd"] = hwnd;
+            msg["delta"] = delta;
+            Emit(msg);
         }
 
         private static SherpaTtsSpec ParseSherpaSpec(Dictionary<string, object> st)
@@ -2396,7 +3131,8 @@ namespace SelectionHelper
             IntPtr hwnd,
             string editability,
             string strategy,
-            bool isObsidian)
+            bool isObsidian,
+            bool isFloatingCard = false)
         {
             Dictionary<string, object> msg = new Dictionary<string, object>();
             msg["type"] = "action_clicked";
@@ -2408,6 +3144,7 @@ namespace SelectionHelper
             msg["editability"] = editability ?? "unknown";
             msg["strategy"] = strategy ?? "none";
             msg["isObsidian"] = isObsidian;
+            msg["isFloatingCard"] = isFloatingCard;
             Emit(msg);
         }
 

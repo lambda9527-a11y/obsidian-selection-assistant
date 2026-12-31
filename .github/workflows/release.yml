@@ -45,6 +45,22 @@ jobs:
         with:
           name: macos-helper
           path: dist
+      - name: Verify release assets
+        shell: pwsh
+        run: |
+          $assets = @(
+            "dist/main.js",
+            "dist/manifest.json",
+            "dist/styles.css",
+            "dist/floating-preload.cjs",
+            "dist/selection-helper.exe",
+            "dist/selection-helper-darwin"
+          )
+          foreach ($asset in $assets) {
+            if (-not (Test-Path -LiteralPath $asset)) {
+              throw "Missing required release asset: $asset"
+            }
+          }
       - name: Create GitHub Release
         shell: pwsh
         env:
@@ -55,6 +71,7 @@ jobs:
             dist/main.js `
             dist/manifest.json `
             dist/styles.css `
+            dist/floating-preload.cjs `
             dist/selection-helper.exe `
             dist/selection-helper-darwin `
             --title "Selection Assistant $env:TAG_NAME" `

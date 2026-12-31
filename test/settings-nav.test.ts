@@ -13,6 +13,7 @@ import {
 const EXPECTED_TAB_IDS: ReadonlyArray<SettingsTabId> = [
 	"general",
 	"appearance",
+	"floating",
 	"translation",
 	"prompts",
 	"tts",
@@ -21,9 +22,9 @@ const EXPECTED_TAB_IDS: ReadonlyArray<SettingsTabId> = [
 ];
 
 describe("SETTINGS_TABS metadata catalog", () => {
-	it("contains the expected 7 unique tabs including DEFAULT_SETTINGS_TAB", () => {
+	it("contains the expected 8 unique tabs including DEFAULT_SETTINGS_TAB", () => {
 		assert.ok(SETTINGS_TABS.length > 0);
-		assert.equal(SETTINGS_TABS.length, 7);
+		assert.equal(SETTINGS_TABS.length, 8);
 		assert.equal(DEFAULT_SETTINGS_TAB, "general");
 
 		const ids = SETTINGS_TABS.map((tab) => tab.id);

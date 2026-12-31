@@ -99,6 +99,41 @@ export const IN_APP_EXCLUDED_BUTTONS: ReadonlySet<string> = new Set([
 	"screenshot_translate",
 ]);
 
+export const SELECT_ALL_PRIMARY_BUTTONS: readonly BuiltInToolbarButtonId[] = ["translate", "optimize_prompt"];
+export const MAX_SELECT_ALL_VISIBLE_BUTTONS = 2;
+
+const PURE_MODIFIER_KEYS: ReadonlySet<string> = new Set([
+	"Control",
+	"Shift",
+	"Alt",
+	"Meta",
+	"CapsLock",
+	"NumLock",
+	"ScrollLock",
+	"Fn",
+]);
+
+/**
+ * Returns whether a keyboard event key represents a standalone modifier/lock key.
+ */
+export function isPureModifierKey(key: string): boolean {
+	return PURE_MODIFIER_KEYS.has(key);
+}
+
+/**
+ * Detects a clean Ctrl+A (Windows/Linux) or Cmd+A (macOS) select-all shortcut without extra modifiers,
+ * key repeat, or active IME composition.
+ */
+export function isSelectAllKeyEvent(
+	ev: Pick<KeyboardEvent, "key" | "code" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey" | "repeat" | "isComposing">,
+	isMac: boolean,
+): boolean {
+	if (ev.isComposing || ev.repeat || ev.altKey || ev.shiftKey) return false;
+	const hasPrimaryMod = isMac ? ev.metaKey && !ev.ctrlKey : ev.ctrlKey && !ev.metaKey;
+	if (!hasPrimaryMod) return false;
+	return ev.code === "KeyA" || (typeof ev.key === "string" && ev.key.toLowerCase() === "a");
+}
+
 /**
  * Type guard checking whether a toolbar button ID is supported in Built-in Mode
  * (excludes Windows-companion-only capture actions such as "screenshot" and "screenshot_translate").
@@ -113,6 +148,16 @@ export function isInAppToolbarButton(id: string): id is BuiltInToolbarButtonId {
  */
 export function getBuiltInToolbarButtons(order: readonly ToolbarButtonId[]): ToolbarButtonId[] {
 	return normalizeToolbarOrder(order).filter((id) => isInAppToolbarButton(id));
+}
+
+/**
+ * Returns the built-in toolbar button order for `select_all` (Ctrl+A / Cmd+A) triggers,
+ * always placing `translate` and `optimize_prompt` first and preserving remaining order in overflow.
+ */
+export function getSelectAllBuiltInToolbarButtons(order: readonly ToolbarButtonId[]): ToolbarButtonId[] {
+	const base = getBuiltInToolbarButtons(order);
+	const pinnedSet = new Set<ToolbarButtonId>(SELECT_ALL_PRIMARY_BUTTONS);
+	return [...SELECT_ALL_PRIMARY_BUTTONS, ...base.filter((id) => !pinnedSet.has(id))];
 }
 
 /**

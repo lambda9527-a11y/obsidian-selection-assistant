@@ -1,11 +1,13 @@
 import type { App } from "obsidian";
 import { detectLanguage } from "./detect.ts";
 import { getLanguage, QUICK_CARD_LANGUAGES } from "./languages.ts";
-import { readObsidianSelection } from "./obsidian-bridge.ts";
+import { readObsidianSelection, type ObsidianSelectionTargetSnapshot } from "./obsidian-bridge.ts";
 import { MAX_VISIBLE_TOOLBAR_BUTTONS } from "./policy.ts";
 import {
 	BUILTIN_TOOLBAR_META,
 	IN_APP_EXCLUDED_BUTTONS,
+	MAX_SELECT_ALL_VISIBLE_BUTTONS,
+	SELECT_ALL_PRIMARY_BUTTONS,
 	clampDraggedPosition,
 	clampHoverPillPosition,
 	clampOverlayPosition,
@@ -13,7 +15,10 @@ import {
 	getBuiltInToolbarButtons,
 	getCardModeTitle,
 	getCardResultNoun,
+	getSelectAllBuiltInToolbarButtons,
 	isInAppToolbarButton,
+	isPureModifierKey,
+	isSelectAllKeyEvent,
 	mapTtsRateToSpeechRate,
 	mapTtsVolumeToSpeechVolume,
 	parseInlineMarkdown,
@@ -39,6 +44,8 @@ import type { CardActionMode, SelectionAssistantSettings } from "./types.ts";
 export {
 	BUILTIN_TOOLBAR_META,
 	IN_APP_EXCLUDED_BUTTONS,
+	MAX_SELECT_ALL_VISIBLE_BUTTONS,
+	SELECT_ALL_PRIMARY_BUTTONS,
 	clampDraggedPosition,
 	clampHoverPillPosition,
 	clampOverlayPosition,
@@ -46,7 +53,10 @@ export {
 	getBuiltInToolbarButtons,
 	getCardModeTitle,
 	getCardResultNoun,
+	getSelectAllBuiltInToolbarButtons,
 	isInAppToolbarButton,
+	isPureModifierKey,
+	isSelectAllKeyEvent,
 	mapTtsRateToSpeechRate,
 	mapTtsVolumeToSpeechVolume,
 	parseInlineMarkdown,
@@ -88,6 +98,7 @@ export interface InAppOverlayHost {
 		text: string;
 		editable: boolean;
 		targetLangCode?: string;
+		targetSnapshot?: ObsidianSelectionTargetSnapshot;
 	}) => void;
 	onRetry: () => void;
 	onRetranslate: (targetLangCode: string) => void;
@@ -95,6 +106,16 @@ export interface InAppOverlayHost {
 	onCancelAiAction: () => void;
 	onReplaceText: (text: string) => { ok: boolean; reason: string };
 	onDiagnostic: (event: string, reason: string) => void;
+	onPinToFloatingCard?: (info: {
+		sourceText: string;
+		translatedText: string;
+		targetLangCode: string;
+		mode: CardActionMode;
+		isImage: boolean;
+		isStreaming: boolean;
+		isComplete: boolean;
+		isTruncated: boolean;
+	}) => boolean | void;
 }
 
 export interface BeginCardStreamInfo {
@@ -125,6 +146,8 @@ interface PointerDownRecord {
 }
 
 const SELECTION_PROBE_DELAY_MS = 30;
+const SELECT_ALL_PROBE_DELAY_MS = 65;
+const MAX_SELECT_ALL_ANCHOR_HEIGHT = 44;
 const SELECTION_DRAG_THRESHOLD_PX = 4;
 const PILL_BUTTON_DRAG_THRESHOLD_PX = 6;
 const PILL_GRIP_DRAG_THRESHOLD_PX = 2;
@@ -464,6 +487,8 @@ export class InAppOverlayManager {
 	private pillExpanded = false;
 	private pillDragging = false;
 	private pillPreviewMode = false;
+	private pillDisplayMode: "standard" | "select_all" = "standard";
+	private pendingProbeMode: "standard" | "select_all" = "standard";
 	private pillPos: Point2D = { x: 0, y: 0 };
 	private suppressNextPillClick = false;
 
@@ -504,6 +529,7 @@ export class InAppOverlayManager {
 	private cardHasManualPos = false;
 	private cardPos: Point2D = { x: 0, y: 0 };
 	private cardState: "idle" | "streaming" | "done" | "error" = "idle";
+	private cardTruncated = false;
 	private cardMode: CardActionMode = "translate";
 	private cardEditable = false;
 	private cardIsImage = false;
@@ -619,17 +645,45 @@ export class InAppOverlayManager {
 		};
 
 		const onKeyDown = (ev: KeyboardEvent) => {
-			if (ev.key !== "Escape") return;
-			if (!this.pillVisible && !this.cardVisible) return;
+			if (ev.key === "Escape") {
+				if (!this.pillVisible && !this.cardVisible) return;
 
-			ev.preventDefault();
-			if (this.cardVisible) {
-				this.host.onCancelAiAction();
+				ev.preventDefault();
+				if (this.cardVisible) {
+					this.host.onCancelAiAction();
+				}
+				if (this.speech.isSpeaking()) {
+					this.speech.stop();
+				}
+				this.dismissAll();
+				return;
 			}
-			if (this.speech.isSpeaking()) {
-				this.speech.stop();
+
+			const isMac = typeof process !== "undefined" && process.platform === "darwin";
+			const isPrimarySelectAllKey =
+				!ev.altKey &&
+				!ev.shiftKey &&
+				(isMac ? ev.metaKey && !ev.ctrlKey : ev.ctrlKey && !ev.metaKey) &&
+				(ev.code === "KeyA" || (typeof ev.key === "string" && ev.key.toLowerCase() === "a"));
+			if (isPrimarySelectAllKey && ev.repeat) return;
+			if (isSelectAllKeyEvent(ev, isMac)) {
+				if (this.pillPreviewMode && asHtmlElement(asEventNode(ev.target))?.closest(".sa-settings-root")) return;
+				const settings = this.host.getSettings();
+				if (settings.enabled && settings.selectAllToolbarEnabled && !this.host.isYieldedToCompanion()) {
+					this.scheduleSelectAllProbe(win);
+				}
+				return;
 			}
-			this.dismissAll();
+
+			if (!isPureModifierKey(ev.key)) {
+				if (this.probeTimer && this.pendingProbeMode === "select_all") {
+					this.probeTimer = clearManagedTimer(this.probeTimer);
+					this.pendingProbeMode = "standard";
+				}
+				if (this.pillVisible && !this.cardVisible && !this.pillPreviewMode && this.pillDisplayMode === "select_all") {
+					this.hidePill();
+				}
+			}
 		};
 
 		const onScroll = (ev: Event) => {
@@ -706,7 +760,7 @@ export class InAppOverlayManager {
 				this.renderPillButtons();
 				this.reclampPillInViewport();
 
-				if (!settings.toolbarHoverEnabled || this.pillExpanded) {
+				if (!settings.toolbarHoverEnabled || this.pillExpanded || this.pillDisplayMode === "select_all") {
 					this.closeHoverPill(true);
 				} else if (wasHoverVisible && !wasPinnedSpeaking && !wasPinnedCopy && prevHost) {
 					const nextSub = this.pillPrimaryIds.includes(prevHost)
@@ -754,6 +808,7 @@ export class InAppOverlayManager {
 		this.retryPending = false;
 		this.retryWatchdogTimer = clearManagedTimer(this.retryWatchdogTimer);
 		this.cardState = "done";
+		this.cardTruncated = false;
 		this.sourceText = "";
 		this.sourceLangCode = "en";
 		this.targetLangCode = target?.code ?? "zh-Hans";
@@ -805,6 +860,7 @@ export class InAppOverlayManager {
 		this.cardHasManualPos = true;
 		this.applyCardPosition(this.cardPos);
 
+		this.pillDisplayMode = "standard";
 		this.pillExpanded = false;
 		this.renderPillButtons();
 		this.pillEl.setCssProps(cssVars);
@@ -869,6 +925,7 @@ export class InAppOverlayManager {
 			mode,
 			text: snap.text,
 			editable: snap.isEditable,
+			targetSnapshot: snap.target,
 		});
 		return true;
 	}
@@ -901,6 +958,7 @@ export class InAppOverlayManager {
 		this.cardEditable = info.editable;
 		this.cardIsImage = Boolean(info.isImage);
 		this.cardState = "streaming";
+		this.cardTruncated = false;
 		this.sourceText = info.sourceText;
 		this.resultText = "";
 		this.sourceLangCode = info.sourceLangCode;
@@ -1034,6 +1092,7 @@ export class InAppOverlayManager {
 		if (!this.cardVisible) return;
 		this.resultText = text;
 		this.cardState = "done";
+		this.cardTruncated = Boolean(truncated);
 
 		if (this.cardStatusEl) {
 			this.cardStatusEl.addClass("is-hidden");
@@ -1100,6 +1159,7 @@ export class InAppOverlayManager {
 		if (!this.cardVisible) return;
 
 		this.cardState = "error";
+		this.cardTruncated = false;
 		const normalizedAction: InAppCardErrorAction =
 			errorAction === "retry" || errorAction === "open_settings" ? errorAction : "none";
 		this.cardErrorAction = normalizedAction;
@@ -1238,6 +1298,7 @@ export class InAppOverlayManager {
 		this.cardErrorSettingsTab = "translation";
 		this.retryPending = false;
 		this.lastAnchor = null;
+		this.pendingProbeMode = "standard";
 		this.suppressNextPillClick = false;
 		this.savedFocusEl = null;
 		this.savedEditableRange = null;
@@ -1265,8 +1326,10 @@ export class InAppOverlayManager {
 
 	private scheduleSelectionProbe(win: Window, pointerPoint: Point2D): void {
 		this.probeTimer = clearManagedTimer(this.probeTimer);
+		this.pendingProbeMode = "standard";
 		const id = win.setTimeout(() => {
 			this.probeTimer = null;
+			this.pendingProbeMode = "standard";
 			const settings = this.host.getSettings();
 			if (!settings.enabled || this.host.isYieldedToCompanion()) {
 				this.hidePill();
@@ -1283,16 +1346,44 @@ export class InAppOverlayManager {
 			const anchor = this.computeSelectionAnchor(win, pointerPoint);
 			this.lastAnchor = anchor;
 			this.captureSavedFocus(win);
-			this.showPill(win, anchor);
+			this.showPill(win, anchor, "standard");
 		}, SELECTION_PROBE_DELAY_MS);
 		this.probeTimer = { win, id };
 	}
 
-	private showPill(win: Window, anchor: AnchorBox): void {
+	private scheduleSelectAllProbe(win: Window): void {
+		this.probeTimer = clearManagedTimer(this.probeTimer);
+		this.pendingProbeMode = "select_all";
+		const id = win.setTimeout(() => {
+			this.probeTimer = null;
+			this.pendingProbeMode = "standard";
+			const settings = this.host.getSettings();
+			if (!settings.enabled || !settings.selectAllToolbarEnabled || this.host.isYieldedToCompanion()) {
+				this.hidePill();
+				return;
+			}
+			const snap = readObsidianSelection(this.host.app);
+			if (!snap.ok || snap.isPassword || !snap.isEditable) {
+				if (snap.isPassword) {
+					this.host.onDiagnostic("inapp_rejected", "rejected:password");
+				}
+				this.hidePill();
+				return;
+			}
+			const anchor = this.computeFocusedEditableAnchor(win);
+			this.lastAnchor = anchor;
+			this.captureSavedFocus(win);
+			this.showPill(win, anchor, "select_all");
+		}, SELECT_ALL_PROBE_DELAY_MS);
+		this.probeTimer = { win, id };
+	}
+
+	private showPill(win: Window, anchor: AnchorBox, mode: "standard" | "select_all" = "standard"): void {
 		this.ensureOverlayMounted(win);
 		if (!this.pillEl) return;
 
 		this.pillPreviewMode = false;
+		this.pillDisplayMode = mode;
 		this.pillCopyTimer = clearManagedTimer(this.pillCopyTimer);
 		this.closeHoverPill(true);
 		this.pillExpanded = false;
@@ -1325,6 +1416,7 @@ export class InAppOverlayManager {
 		this.pillVisible = false;
 		this.pillExpanded = false;
 		this.pillDragging = false;
+		this.pillDisplayMode = "standard";
 		if (this.pillEl) {
 			this.pillEl.removeClass("is-visible");
 			this.pillEl.removeClass("is-dragging");
@@ -1506,8 +1598,15 @@ export class InAppOverlayManager {
 		this.pillActionButtons.clear();
 		this.pillPrimaryIds = [];
 
-		const ordered = getBuiltInToolbarButtons(this.host.getSettings().toolbarOrder);
-		const { primary, overflow } = splitCollapsibleButtons(ordered, MAX_VISIBLE_TOOLBAR_BUTTONS);
+		const settings = this.host.getSettings();
+		const isSelectAll = this.pillDisplayMode === "select_all";
+		const ordered = isSelectAll
+			? getSelectAllBuiltInToolbarButtons(settings.toolbarOrder)
+			: getBuiltInToolbarButtons(settings.toolbarOrder);
+		const { primary, overflow } = splitCollapsibleButtons(
+			ordered,
+			isSelectAll ? MAX_SELECT_ALL_VISIBLE_BUTTONS : MAX_VISIBLE_TOOLBAR_BUTTONS,
+		);
 
 		for (const id of primary) {
 			if (isInAppToolbarButton(id)) {
@@ -1563,9 +1662,10 @@ export class InAppOverlayManager {
 
 	private syncPillHoverIndicators(): void {
 		const settings = this.host.getSettings();
+		const suppressHover = this.pillDisplayMode === "select_all" && !this.pillExpanded;
 		for (const [id, btn] of this.pillActionButtons) {
 			const isPrimary = this.pillPrimaryIds.includes(id);
-			const subId = !this.pillExpanded && isPrimary ? resolveBuiltInHoverSubAction(id, settings) : null;
+			const subId = !this.pillExpanded && !suppressHover && isPrimary ? resolveBuiltInHoverSubAction(id, settings) : null;
 			const hasHoverSub = subId !== null;
 			btn.toggleClass("has-hover-sub", hasHoverSub);
 			if (hasHoverSub) {
@@ -1580,6 +1680,7 @@ export class InAppOverlayManager {
 		return (
 			this.pillVisible &&
 			!this.pillExpanded &&
+			this.pillDisplayMode !== "select_all" &&
 			!this.pillDragging &&
 			!this.hoverPinnedForSpeaking &&
 			!this.hoverPinnedForCopyToast &&
@@ -1932,6 +2033,7 @@ export class InAppOverlayManager {
 				mode: id,
 				text: snap.text,
 				editable: snap.isEditable,
+				targetSnapshot: snap.target,
 			});
 		}
 	}
@@ -2015,6 +2117,18 @@ export class InAppOverlayManager {
 			cls: "sa-inapp-lang-select",
 			attr: { "aria-label": "目标语言" },
 		});
+		const pinBtn =
+			typeof this.host.onPinToFloatingCard === "function"
+				? headerOps.createEl("button", {
+						cls: "sa-inapp-icon-btn sa-inapp-pin-btn",
+						text: "📌",
+						attr: {
+							type: "button",
+							title: "转入独立多开悬浮窗",
+							"aria-label": "转入独立悬浮窗",
+						},
+					})
+				: null;
 		const closeBtn = headerOps.createEl("button", {
 			cls: "sa-inapp-icon-btn sa-inapp-close-btn",
 			text: "✕",
@@ -2038,6 +2152,39 @@ export class InAppOverlayManager {
 			this.restoreSavedFocusIfNeeded(win);
 			this.host.onRetranslate(nextLang);
 		});
+
+		if (pinBtn) {
+			pinBtn.addEventListener("mousedown", (ev: MouseEvent) => {
+				ev.preventDefault();
+			});
+			pinBtn.addEventListener("click", () => {
+				if (!this.cardVisible || this.pillPreviewMode) return;
+				if (!this.cardIsImage && !this.sourceText && !this.resultText) return;
+				const isDone = this.cardState === "done";
+				const info = {
+					sourceText: this.sourceText,
+					translatedText: this.resultText,
+					targetLangCode:
+						langSelect.value ||
+						this.targetLangCode ||
+						this.host.getSettings().primaryTargetLanguage,
+					mode: this.cardMode,
+					isImage: this.cardIsImage,
+					isStreaming: this.cardState === "streaming",
+					isComplete: isDone,
+					isTruncated: isDone && this.cardTruncated,
+				};
+				const accepted = this.host.onPinToFloatingCard
+					? this.host.onPinToFloatingCard(info)
+					: false;
+				if (accepted === false) return;
+				this.speech.stop();
+				if (info.isStreaming) {
+					this.host.onCancelAiAction();
+				}
+				this.dismissAll();
+			});
+		}
 
 		closeBtn.addEventListener("mousedown", (ev: MouseEvent) => {
 			ev.preventDefault();
@@ -2373,7 +2520,10 @@ export class InAppOverlayManager {
 						this.closeHoverPill(true);
 					}
 				} else {
-					const hostId = !this.pillExpanded ? this.findVisibleHoverHostForSubAction("speak") : null;
+					const hostId =
+						!this.pillExpanded && this.pillDisplayMode !== "select_all"
+							? this.findVisibleHoverHostForSubAction("speak")
+							: null;
 					if (hostId) {
 						this.hoverPinnedForSpeaking = true;
 						this.showHoverPillForHost(hostId, "speak");
@@ -2631,6 +2781,7 @@ export class InAppOverlayManager {
 			}
 		}
 		if (
+			shouldRestoreFocus &&
 			this.savedEditableRange &&
 			this.savedFocusEl?.isConnected &&
 			this.savedFocusEl.isContentEditable &&
@@ -2654,6 +2805,37 @@ export class InAppOverlayManager {
 		const cx = Math.round(win.innerWidth / 2);
 		const cy = Math.round(win.innerHeight * 0.24);
 		return { left: cx - 40, top: cy - 12, right: cx + 40, bottom: cy + 12 };
+	}
+
+	private computeFocusedEditableAnchor(win: Window): AnchorBox {
+		const vw = Math.max(0, win.innerWidth || 0);
+		const vh = Math.max(0, win.innerHeight || 0);
+		const clampTopBand = (box: AnchorBox): AnchorBox => {
+			const left = vw > 0 ? Math.max(0, Math.min(vw, box.left)) : box.left;
+			const right = vw > 0 ? Math.max(0, Math.min(vw, box.right)) : box.right;
+			const top = vh > 0 ? Math.max(0, Math.min(vh, box.top)) : box.top;
+			const rawBottom = vh > 0 ? Math.max(0, Math.min(vh, box.bottom)) : box.bottom;
+			const bottom = Math.min(rawBottom, top + MAX_SELECT_ALL_ANCHOR_HEIGHT);
+			return {
+				left,
+				top,
+				right: Math.max(left, right),
+				bottom: Math.max(top, bottom),
+			};
+		};
+
+		const activeEl = asHtmlElement(win.document.activeElement);
+		if (activeEl) {
+			const tag = activeEl.tagName.toUpperCase();
+			if (tag === "INPUT" || tag === "TEXTAREA") {
+				const r = activeEl.getBoundingClientRect();
+				if (r.width > 0 || r.height > 0) {
+					return clampTopBand({ left: r.left, top: r.top, right: r.right, bottom: r.bottom });
+				}
+			}
+		}
+
+		return clampTopBand(this.computeSelectionAnchor(win));
 	}
 
 	private computeSelectionAnchor(win: Window, fallbackPoint?: Point2D): AnchorBox {

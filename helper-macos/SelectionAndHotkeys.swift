@@ -247,6 +247,20 @@ final class HotkeyManager {
         }
     }
 
+    static func isValidGlobalHotkey(ctrl: Bool, alt: Bool, shift: Bool, win: Bool, vk: Int) -> Bool {
+        if vk <= 0 || vk == 0x1B {
+            return false
+        }
+        let isStandalone = (vk == 0x2C) || (vk >= 0x70 && vk <= 0x7B)
+        if !isStandalone && !ctrl && !alt && !shift && !win {
+            return false
+        }
+        if !isStandalone && shift && !ctrl && !alt && !win {
+            return false
+        }
+        return true
+    }
+
     static func translateWindowsVkToCarbon(_ vk: Int) -> UInt32? {
         // Explicitly refuse Escape or invalid keys.
         if vk <= 0 || vk == 0x1B {
@@ -338,25 +352,35 @@ final class HotkeyManager {
         var registeredAny = false
         var shotCombo: (UInt32, UInt32)?
 
-        if let carbonKey = HotkeyManager.translateWindowsVkToCarbon(config.screenshotHotkeyVk) {
+        if HotkeyManager.isValidGlobalHotkey(
+            ctrl: config.screenshotHotkeyCtrl,
+            alt: config.screenshotHotkeyAlt,
+            shift: config.screenshotHotkeyShift,
+            win: config.screenshotHotkeyWin,
+            vk: config.screenshotHotkeyVk
+        ), let carbonKey = HotkeyManager.translateWindowsVkToCarbon(config.screenshotHotkeyVk) {
             let mods = HotkeyManager.translateModifiers(
                 ctrl: config.screenshotHotkeyCtrl,
                 alt: config.screenshotHotkeyAlt,
                 shift: config.screenshotHotkeyShift,
                 win: config.screenshotHotkeyWin
             )
-            if mods != 0 || (config.screenshotHotkeyVk >= 0x70 && config.screenshotHotkeyVk <= 0x7B) || config.screenshotHotkeyVk == 0x2C {
-                let id = EventHotKeyID(signature: HotkeyManager.hotkeySignature, id: HotkeyManager.screenshotHotkeyID)
-                var ref: EventHotKeyRef?
-                if RegisterEventHotKey(carbonKey, mods, id, GetApplicationEventTarget(), 0, &ref) == noErr, let validRef = ref {
-                    screenshotHotKeyRef = validRef
-                    shotCombo = (carbonKey, mods)
-                    registeredAny = true
-                }
+            let id = EventHotKeyID(signature: HotkeyManager.hotkeySignature, id: HotkeyManager.screenshotHotkeyID)
+            var ref: EventHotKeyRef?
+            if RegisterEventHotKey(carbonKey, mods, id, GetApplicationEventTarget(), 0, &ref) == noErr, let validRef = ref {
+                screenshotHotKeyRef = validRef
+                shotCombo = (carbonKey, mods)
+                registeredAny = true
             }
         }
 
-        if let carbonKey = HotkeyManager.translateWindowsVkToCarbon(config.screenshotTranslateHotkeyVk) {
+        if HotkeyManager.isValidGlobalHotkey(
+            ctrl: config.screenshotTranslateHotkeyCtrl,
+            alt: config.screenshotTranslateHotkeyAlt,
+            shift: config.screenshotTranslateHotkeyShift,
+            win: config.screenshotTranslateHotkeyWin,
+            vk: config.screenshotTranslateHotkeyVk
+        ), let carbonKey = HotkeyManager.translateWindowsVkToCarbon(config.screenshotTranslateHotkeyVk) {
             let mods = HotkeyManager.translateModifiers(
                 ctrl: config.screenshotTranslateHotkeyCtrl,
                 alt: config.screenshotTranslateHotkeyAlt,
@@ -364,7 +388,7 @@ final class HotkeyManager {
                 win: config.screenshotTranslateHotkeyWin
             )
             let isDuplicate = shotCombo.map { $0.0 == carbonKey && $0.1 == mods } ?? false
-            if !isDuplicate && (mods != 0 || (config.screenshotTranslateHotkeyVk >= 0x70 && config.screenshotTranslateHotkeyVk <= 0x7B) || config.screenshotTranslateHotkeyVk == 0x2C) {
+            if !isDuplicate {
                 let id = EventHotKeyID(signature: HotkeyManager.hotkeySignature, id: HotkeyManager.screenshotTranslateHotkeyID)
                 var ref: EventHotKeyRef?
                 if RegisterEventHotKey(carbonKey, mods, id, GetApplicationEventTarget(), 0, &ref) == noErr, let validRef = ref {
@@ -750,6 +774,103 @@ final class SelectionEngine {
         return outcome
     }
 
+    func probeSelectAllExternalApp(
+        config: HelperConfig,
+        app: FrontmostAppInfo,
+        fallbackCursorPt: CGPoint
+    ) -> ProbeOutcome {
+        var outcome = ProbeOutcome()
+        outcome.pid = app.pid
+        outcome.processName = app.processName
+        outcome.anchorCgRect = CGRect(x: fallbackCursorPt.x, y: fallbackCursorPt.y, width: 4, height: 20)
+
+        if app.pid <= 0 {
+            outcome.reason = "no-foreground-window"
+            return outcome
+        }
+        if MacSystemGuards.isWorkstationLocked() {
+            outcome.reason = "workstation-locked"
+            return outcome
+        }
+        if MacSystemGuards.isBlacklisted(config, app: app) {
+            outcome.reason = "rejected:blacklist"
+            return outcome
+        }
+        if MacSystemGuards.isTerminal(config, app: app) {
+            outcome.reason = "rejected:terminal-select-all"
+            return outcome
+        }
+        guard MacSystemGuards.isAccessibilityTrusted(prompt: false) else {
+            outcome.reason = "rejected:ax-untrusted-select-all"
+            return outcome
+        }
+
+        enableManualAccessibilityIfNeeded(pid: app.pid)
+
+        guard let focusEl = copyFocusedElement(pid: app.pid) else {
+            outcome.reason = "rejected:no-focused-element"
+            return outcome
+        }
+        AXUIElementSetMessagingTimeout(focusEl, 0.15)
+        if isPasswordElement(focusEl) {
+            outcome.reason = "rejected:password"
+            return outcome
+        }
+
+        let role = copyStringAttribute(focusEl, kAXRoleAttribute as CFString) ?? ""
+        guard resolveEditability(focusEl, role: role) == "editable" else {
+            outcome.reason = "rejected:not-editable"
+            return outcome
+        }
+
+        if let valueStr = copyStringAttribute(focusEl, kAXValueAttribute as CFString),
+           valueStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            outcome.reason = "rejected:empty-input"
+            return outcome
+        }
+
+        let item = inspectSingleElement(focusEl, readText: false, isTerminal: false, fallbackPt: fallbackCursorPt)
+        if item.isPassword {
+            outcome.reason = "rejected:password"
+            return outcome
+        }
+        var targetEl = focusEl
+        var selectedItem = item
+        if !selectedItem.hasSelection, let ancestor = copyEditableAncestor(focusEl) {
+            AXUIElementSetMessagingTimeout(ancestor, 0.12)
+            if isPasswordElement(ancestor) {
+                outcome.reason = "rejected:password"
+                return outcome
+            }
+            if let ancVal = copyStringAttribute(ancestor, kAXValueAttribute as CFString),
+               ancVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                outcome.reason = "rejected:empty-input"
+                return outcome
+            }
+            let ancItem = inspectSingleElement(ancestor, readText: false, isTerminal: false, fallbackPt: fallbackCursorPt)
+            if ancItem.isPassword {
+                outcome.reason = "rejected:password"
+                return outcome
+            }
+            if ancItem.hasSelection {
+                targetEl = ancestor
+                selectedItem = ancItem
+            }
+        }
+        guard selectedItem.hasSelection else {
+            outcome.reason = "rejected:no-selection"
+            return outcome
+        }
+
+        let hostRect = elementFrame(targetEl) ?? elementFrame(focusEl)
+        outcome.offered = true
+        outcome.reason = "offered"
+        outcome.strategy = "ax"
+        outcome.editability = "editable"
+        outcome.anchorCgRect = normalizeSelectAllAnchorRect(selectedItem.rawSelectionCgRect, host: hostRect, fallbackPt: fallbackCursorPt)
+        return outcome
+    }
+
     // MARK: External Read
 
     func readExternalSelection(config: HelperConfig, tokenId: String, consume: Bool) -> ReadOutcome {
@@ -779,6 +900,55 @@ final class SelectionEngine {
             outcome.reason = "ax-permission-required"
             outcome.strategy = "ax-untrusted"
             outcome.editability = "readonly"
+            return outcome
+        }
+
+        if tok.trigger == "select_all" {
+            if isTerminal {
+                outcome.reason = "rejected:terminal-select-all"
+                return outcome
+            }
+            enableManualAccessibilityIfNeeded(pid: front.pid)
+            if let focusEl = copyFocusedElement(pid: front.pid) {
+                let candidates: [AXUIElement] = [focusEl] + (copyEditableAncestor(focusEl).map { [$0] } ?? [])
+                for cand in candidates {
+                    let item = inspectSingleElement(cand, readText: true, isTerminal: false, fallbackPt: tok.upCgPt)
+                    if item.isPassword {
+                        outcome.reason = "rejected:password"
+                        return outcome
+                    }
+                    let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        outcome.ok = true
+                        outcome.text = trimmed
+                        outcome.strategy = "ax"
+                        outcome.reason = "ok"
+                        if item.editability != "unknown" {
+                            outcome.editability = item.editability
+                        }
+                        return outcome
+                    }
+                }
+            }
+            // Never fall through to cursor-hit inspectAccessibility for select_all (mouse cursor may rest over unrelated text).
+            guard config.compatFallbackEnabled else {
+                outcome.reason = "no-selection-ax"
+                return outcome
+            }
+            guard let copied = readViaTransientPasteboardCopy(expectedPid: tok.pid) else {
+                outcome.reason = "no-selection-found"
+                return outcome
+            }
+            let copiedTrimmed = copied.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !copiedTrimmed.isEmpty else {
+                outcome.reason = "no-selection-found"
+                return outcome
+            }
+            outcome.ok = true
+            outcome.text = copiedTrimmed
+            outcome.strategy = "pasteboard-fallback"
+            outcome.reason = "ok"
+            outcome.editability = "editable"
             return outcome
         }
 
@@ -981,6 +1151,7 @@ final class SelectionEngine {
         var text = ""
         var editability = "unknown"
         var selectionCgRect: CGRect = .zero
+        var rawSelectionCgRect: CGRect = .zero
     }
 
     private func inspectAccessibility(
@@ -1133,6 +1304,7 @@ final class SelectionEngine {
 
         if res.hasSelection {
             if let range = selectedRange, let rect = boundsForRange(el, range: range) {
+                res.rawSelectionCgRect = rect
                 res.selectionCgRect = validateAnchorRect(rect, fallbackPt: fallbackPt)
             } else {
                 res.selectionCgRect = CGRect(x: fallbackPt.x, y: fallbackPt.y, width: 4, height: 20)
@@ -1149,6 +1321,7 @@ final class SelectionEngine {
                 res.text = markerText
             }
             if let rect = boundsForTextMarkerRange(el, markerRange: markerRange) {
+                res.rawSelectionCgRect = rect
                 res.selectionCgRect = validateAnchorRect(rect, fallbackPt: fallbackPt)
             } else {
                 res.selectionCgRect = CGRect(x: fallbackPt.x, y: fallbackPt.y, width: 4, height: 20)
@@ -1251,21 +1424,43 @@ final class SelectionEngine {
         return false
     }
 
-    private func resolveEditability(_ el: AXUIElement, role: String) -> String {
-        var settable: DarwinBoolean = false
-        if AXUIElementIsAttributeSettable(el, kAXSelectedTextAttribute as CFString, &settable) == .success {
-            if settable.boolValue {
-                return "editable"
-            }
+    private func copyEditableAncestor(_ el: AXUIElement) -> AXUIElement? {
+        guard let editableAncestorRef = copyAttribute(el, "AXEditableAncestor" as CFString),
+              CFGetTypeID(editableAncestorRef) == AXUIElementGetTypeID() else {
+            return nil
         }
+        let ancestor = editableAncestorRef as! AXUIElement
+        AXUIElementSetMessagingTimeout(ancestor, 0.12)
+        let ancestorRole = copyStringAttribute(ancestor, kAXRoleAttribute as CFString) ?? ""
+        guard ancestorRole != "AXStaticText" && ancestorRole != "AXWebArea" && !isPasswordElement(ancestor) else {
+            return nil
+        }
+        let ancestorEnabled = (copyAttribute(ancestor, kAXEnabledAttribute as CFString) as? Bool) ?? true
+        return ancestorEnabled ? ancestor : nil
+    }
+
+    private func resolveEditability(_ el: AXUIElement, role: String) -> String {
         if let enabled = copyAttribute(el, kAXEnabledAttribute as CFString) as? Bool, !enabled {
             return "readonly"
         }
+        var settable: DarwinBoolean = false
+        if AXUIElementIsAttributeSettable(el, kAXSelectedTextAttribute as CFString, &settable) == .success,
+           settable.boolValue {
+            return "editable"
+        }
         if role == "AXTextField" || role == "AXTextArea" || role == "AXComboBox" || role == "AXSearchField" {
-            return settable.boolValue ? "editable" : "readonly"
+            var valueSettable: DarwinBoolean = false
+            if AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &valueSettable) == .success,
+               valueSettable.boolValue {
+                return "editable"
+            }
+            return "readonly"
         }
         if role == "AXStaticText" || role == "AXWebArea" {
             return "readonly"
+        }
+        if copyEditableAncestor(el) != nil {
+            return "editable"
         }
         return "unknown"
     }
@@ -1366,6 +1561,21 @@ final class SelectionEngine {
             return CGRect(x: fallbackPt.x, y: fallbackPt.y, width: 4, height: 20)
         }
         return rect
+    }
+
+    private func normalizeSelectAllAnchorRect(_ rect: CGRect, host: CGRect?, fallbackPt: CGPoint) -> CGRect {
+        func isUsable(_ r: CGRect) -> Bool {
+            return r.origin.x.isFinite && r.origin.y.isFinite &&
+                r.size.width.isFinite && r.size.height.isFinite &&
+                r.width > 0 && r.height > 0 && r.width <= 3600
+        }
+        if isUsable(rect) {
+            return CGRect(x: rect.origin.x, y: rect.origin.y, width: rect.width, height: min(rect.height, 40))
+        }
+        if let host = host, isUsable(host) {
+            return CGRect(x: host.origin.x, y: host.origin.y, width: host.width, height: min(host.height, 40))
+        }
+        return CGRect(x: fallbackPt.x, y: fallbackPt.y, width: 4, height: 20)
     }
 
     private func isBrowserApp(_ app: FrontmostAppInfo) -> Bool {

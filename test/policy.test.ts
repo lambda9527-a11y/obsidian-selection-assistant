@@ -159,9 +159,18 @@ describe("DiagnosticBuffer", () => {
 
 		assert.equal(hotkeyRec.trigger, "hotkey");
 		assert.equal(altRightClickRec.trigger, "alt_right_click");
+		const selectAllRec = buf.push({
+			event: "toolbar_offered",
+			reason: "select_all_editable",
+			processName: "notepad.exe",
+			trigger: "select_all",
+			strategy: "uia",
+			editability: "editable",
+		});
+		assert.equal(selectAllRec.trigger, "select_all");
 		assert.deepEqual(
 			buf.list().map((r) => r.trigger),
-			["alt_right_click", "hotkey"],
+			["select_all", "alt_right_click", "hotkey"],
 		);
 	});
 });
@@ -507,6 +516,7 @@ describe("DEFAULT_SETTINGS", () => {
 		assert.equal(DEFAULT_SETTINGS.screenshotHotkey, "Ctrl+Shift+A");
 		assert.equal(DEFAULT_SETTINGS.screenshotHotkeyDirectCapture, false);
 		assert.equal(DEFAULT_SETTINGS.altRightClickToolbarEnabled, true);
+		assert.equal(DEFAULT_SETTINGS.selectAllToolbarEnabled, true);
 		assert.equal(DEFAULT_SETTINGS.toolbarFontBold, true);
 		assert.equal(DEFAULT_SETTINGS.toolbarTextColor, "");
 		assert.equal(MAX_VISIBLE_TOOLBAR_BUTTONS, 4);

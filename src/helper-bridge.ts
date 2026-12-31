@@ -6,12 +6,13 @@ import { resolveMacCacheHelperPath, stageMacHelperBinary } from "./mac-helper-st
 export { resolveMacCacheHelperPath, stageMacHelperBinary };
 import {
 	DEFAULT_SCREENSHOT_HOTKEY,
-	normalizeOptionalHotkeyString,
 	parseHotkeySpec,
 	parseOptionalHotkeySpec,
 	resolveDefaultPicturesDir,
 	resolveEffectiveScreenshotDir,
+	resolveThreeWayHotkeyCollisions,
 } from "./capture-paths.ts";
+import { parseHotkeySpec as parseFloatingHotkeySpec } from "./floating/hotkey.ts";
 import { QUICK_CARD_LANGUAGES } from "./languages.ts";
 import { resolveActiveSkinPreset } from "./skins.ts";
 import { resolveActiveSherpaPayload } from "./offline-tts.ts";
@@ -72,14 +73,24 @@ export function buildConfigurePayload(
 	theme: "dark" | "light",
 	defaultPicturesDir: string,
 ): Record<string, unknown> {
-	const parsedHotkey = typeof settings.screenshotHotkey === "string" ? parseHotkeySpec(settings.screenshotHotkey) : null;
-	const hotkeySpec = parsedHotkey?.valid ? parsedHotkey : parseHotkeySpec(DEFAULT_SCREENSHOT_HOTKEY);
+	const resolvedHotkeys = resolveThreeWayHotkeyCollisions({
+		screenshotHotkey: settings.screenshotHotkey,
+		screenshotTranslateHotkey: settings.screenshotTranslateHotkey,
+		globalHotkey: settings.globalHotkey,
+		globalHotkeyEnabled: Boolean(settings.globalHotkeyEnabled),
+	});
+	const parsedHotkey = parseHotkeySpec(resolvedHotkeys.screenshotHotkey);
+	const hotkeySpec = parsedHotkey.valid ? parsedHotkey : parseHotkeySpec(DEFAULT_SCREENSHOT_HOTKEY);
 	const screenshotHotkeyNorm = hotkeySpec.valid ? hotkeySpec.normalized : DEFAULT_SCREENSHOT_HOTKEY;
-	const normalizedTranslateHotkey = normalizeOptionalHotkeyString(
-		settings.screenshotTranslateHotkey,
-		screenshotHotkeyNorm,
+	const translateHotkeySpec = parseOptionalHotkeySpec(resolvedHotkeys.screenshotTranslateHotkey);
+	const fSpec = parseFloatingHotkeySpec(resolvedHotkeys.globalHotkey || "Alt+A");
+	const floatingAllowed = Boolean(
+		settings.enabled &&
+			resolvedHotkeys.globalHotkeyEnabled &&
+			settings.enableGlobalHotkeyInThisVault &&
+			fSpec.valid &&
+			!resolvedHotkeys.floatingCollides,
 	);
-	const translateHotkeySpec = parseOptionalHotkeySpec(normalizedTranslateHotkey);
 	const effectiveDir = resolveEffectiveScreenshotDir(settings.screenshotSaveDir, defaultPicturesDir);
 	const activeSkin = resolveActiveSkinPreset(settings.skinCategory, settings.eastSkinId, settings.westSkinId);
 	const sherpaResolved = resolveActiveSherpaPayload(settings);
@@ -88,6 +99,7 @@ export function buildConfigurePayload(
 		enabled: settings.enabled,
 		dragEnabled: settings.dragEnabled,
 		dblClickEnabled: settings.dblClickEnabled,
+		selectAllToolbarEnabled: Boolean(settings.selectAllToolbarEnabled),
 		compatFallbackEnabled: settings.compatFallbackEnabled,
 		blacklist: normalizeProcessList(settings.blacklist),
 		terminals: DEFAULT_TERMINALS,
@@ -130,6 +142,14 @@ export function buildConfigurePayload(
 		primaryTargetLanguage: settings.primaryTargetLanguage,
 		secondaryTargetLanguage: settings.secondaryTargetLanguage,
 		altRightClickToolbarEnabled: settings.altRightClickToolbarEnabled,
+		floatingHotkeyEnabled: floatingAllowed,
+		floatingHotkey: fSpec.valid && !resolvedHotkeys.floatingCollides ? fSpec.normalized : "",
+		floatingHotkeyCtrl: fSpec.ctrl,
+		floatingHotkeyAlt: fSpec.alt,
+		floatingHotkeyShift: fSpec.shift,
+		floatingHotkeyWin: fSpec.win,
+		floatingHotkeyVk: fSpec.valid && !resolvedHotkeys.floatingCollides ? fSpec.vk : 0,
+		floatingBypassProcesses: normalizeProcessList(settings.bypassProcesses),
 		theme,
 		languages: QUICK_CARD_LANGUAGES.map((l) => ({ code: l.code, label: l.label })),
 	};
@@ -394,12 +414,43 @@ export class HelperBridge {
 		return this.send({ type: "request_accessibility" });
 	}
 
-	notifyObsidianGesture(trigger: "drag" | "dblclick", x: number, y: number): boolean {
+	notifyObsidianGesture(trigger: "drag" | "dblclick" | "select_all", x: number, y: number): boolean {
 		return this.send({ type: "obsidian_gesture", trigger, x: Math.round(x), y: Math.round(y) });
 	}
 
 	unloadSherpa(): boolean {
 		return this.send({ type: "unload_sherpa" });
+	}
+
+	syncFloatingCardHwnds(hwnds: readonly number[]): boolean {
+		const clean = Array.from(
+			new Set(
+				hwnds
+					.map((h) => Math.trunc(h))
+					.filter((h) => Number.isFinite(h) && h > 0),
+			),
+		);
+		return this.send({ type: "sync_card_hwnds", hwnds: clean });
+	}
+
+	focusHwnd(hwnd: number, topmost?: boolean): boolean {
+		const clean = Math.trunc(hwnd);
+		if (!Number.isFinite(clean) || clean <= 0) return false;
+		return this.send({
+			type: "focus_hwnd",
+			hwnd: clean,
+			...(typeof topmost === "boolean" ? { topmost } : {}),
+		});
+	}
+
+	setTopmost(hwnd: number, topmost: boolean): boolean {
+		const clean = Math.trunc(hwnd);
+		if (!Number.isFinite(clean) || clean <= 0) return false;
+		return this.send({
+			type: "set_topmost",
+			hwnd: clean,
+			topmost: Boolean(topmost),
+		});
 	}
 
 	private sendRaw(child: ChildProcessWithoutNullStreams, payload: Record<string, unknown>): boolean {

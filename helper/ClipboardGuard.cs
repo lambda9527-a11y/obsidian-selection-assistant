@@ -219,11 +219,10 @@ namespace SelectionHelper
             while (waited < timeoutMs)
             {
                 bool anyHeld =
-                    NativeMethods.IsKeyDown(NativeMethods.VK_CONTROL) ||
-                    NativeMethods.IsKeyDown(NativeMethods.VK_MENU) ||
-                    NativeMethods.IsKeyDown(NativeMethods.VK_SHIFT) ||
-                    NativeMethods.IsKeyDown(NativeMethods.VK_LWIN) ||
-                    NativeMethods.IsKeyDown(NativeMethods.VK_RWIN);
+                    NativeMethods.IsPhysicalCtrlDown() ||
+                    NativeMethods.IsPhysicalAltDown() ||
+                    NativeMethods.IsPhysicalShiftDown() ||
+                    NativeMethods.IsPhysicalWinDown();
                 if (!anyHeld) return true;
                 Thread.Sleep(15);
                 waited += 15;

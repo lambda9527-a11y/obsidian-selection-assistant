@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { hotkeysShareChord, parseHotkeySpec as parseFloatingHotkeySpec } from "./floating/hotkey.ts";
 
 export const DEFAULT_SCREENSHOT_HOTKEY = "Ctrl+Shift+A";
 
@@ -300,4 +301,74 @@ export function normalizeOptionalHotkeyString(raw: unknown, forbiddenNormalized?
 		}
 	}
 	return parsed.normalized;
+}
+
+export interface ThreeWayHotkeyResolution {
+	screenshotHotkey: string;
+	screenshotTranslateHotkey: string;
+	globalHotkey: string;
+	globalHotkeyEnabled: boolean;
+	floatingCollides: boolean;
+	collisionReason: string;
+}
+
+/**
+ * Resolves 3-way Win32 VK+modifier chord collisions across `screenshotHotkey`,
+ * `screenshotTranslateHotkey`, and `globalHotkey`.
+ *
+ * Precedence: `screenshotHotkey` > `screenshotTranslateHotkey` > `globalHotkey`.
+ * Preserves existing screenshot hotkeys on upgrade and disables `globalHotkeyEnabled`
+ * whenever `globalHotkey` shares a chord with either screenshot hotkey.
+ */
+export function resolveThreeWayHotkeyCollisions(input: {
+	screenshotHotkey: unknown;
+	screenshotTranslateHotkey: unknown;
+	globalHotkey: unknown;
+	globalHotkeyEnabled: boolean;
+}): ThreeWayHotkeyResolution {
+	const screenshotHotkey = normalizeHotkeyString(input.screenshotHotkey, DEFAULT_SCREENSHOT_HOTKEY);
+	const shotSpec = parseHotkeySpec(screenshotHotkey);
+
+	let screenshotTranslateHotkey = normalizeOptionalHotkeyString(
+		input.screenshotTranslateHotkey,
+		screenshotHotkey,
+	);
+	let transSpec = parseOptionalHotkeySpec(screenshotTranslateHotkey);
+	let collisionReason = "";
+
+	if (screenshotTranslateHotkey && transSpec.valid && transSpec.vk > 0 && hotkeysShareChord(shotSpec, transSpec)) {
+		screenshotTranslateHotkey = "";
+		transSpec = parseOptionalHotkeySpec("");
+		collisionReason = `screenshot-translate-collides-with-screenshot:${screenshotHotkey}`;
+	}
+
+	const rawGlobal = typeof input.globalHotkey === "string" ? input.globalHotkey.trim() : "";
+	const globalHotkey = rawGlobal || "Alt+A";
+	const floatSpec = parseFloatingHotkeySpec(globalHotkey);
+
+	const collidesWithShot = floatSpec.valid && hotkeysShareChord(floatSpec, shotSpec);
+	const collidesWithTrans =
+		Boolean(screenshotTranslateHotkey) &&
+		floatSpec.valid &&
+		transSpec.valid &&
+		transSpec.vk > 0 &&
+		hotkeysShareChord(floatSpec, transSpec);
+	const floatingCollides = collidesWithShot || collidesWithTrans;
+
+	let globalHotkeyEnabled = Boolean(input.globalHotkeyEnabled);
+	if (floatingCollides && globalHotkeyEnabled) {
+		globalHotkeyEnabled = false;
+		collisionReason = collidesWithShot
+			? `floating-collides-with-screenshot:${floatSpec.normalized}`
+			: `floating-collides-with-screenshot-translate:${floatSpec.normalized}`;
+	}
+
+	return {
+		screenshotHotkey,
+		screenshotTranslateHotkey,
+		globalHotkey,
+		globalHotkeyEnabled,
+		floatingCollides,
+		collisionReason,
+	};
 }

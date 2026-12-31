@@ -1,9 +1,11 @@
 import type { SkinCategory } from "./skins.ts";
 
 export type ApiFormat = "anthropic" | "openai";
-export type ReasoningEffort = "none" | "low" | "default";
+export type ReasoningEffort = "default" | "none" | "low" | "medium" | "high";
+export type WindowAllocationPolicy = "smart-multi" | "always-new";
+export type FloatingThemeMode = "system" | "dark" | "light";
 export type Editability = "editable" | "readonly" | "unknown";
-export type TriggerKind = "drag" | "dblclick" | "hotkey" | "alt_right_click" | "none";
+export type TriggerKind = "drag" | "dblclick" | "select_all" | "hotkey" | "alt_right_click" | "none";
 export type ToolbarButtonId =
 	| "translate"
 	| "copy"
@@ -78,6 +80,7 @@ export interface SelectionAssistantSettings {
 	enabled: boolean;
 	dragEnabled: boolean;
 	dblClickEnabled: boolean;
+	selectAllToolbarEnabled: boolean;
 	compatFallbackEnabled: boolean;
 	apiFormat: ApiFormat;
 	endpoint: string;
@@ -129,6 +132,30 @@ export interface SelectionAssistantSettings {
 	screenshotTranslateSaveImage: boolean;
 	altRightClickToolbarEnabled: boolean;
 	blacklist: string[];
+	globalHotkey: string;
+	globalHotkeyEnabled: boolean;
+	enableGlobalHotkeyInThisVault: boolean;
+	fallbackElectronGlobalShortcut: boolean;
+	bypassProcesses: string[];
+	windowAllocationPolicy: WindowAllocationPolicy;
+	maxConcurrentWindows: number;
+	defaultPinned: boolean;
+	defaultBilingual: boolean;
+	defaultFontScalePct: number;
+	translationTextScalePct: number;
+	floatingCardWidth: number;
+	floatingCardHeight: number;
+	floatingCardCustomSize: boolean;
+	floatingCardX: number;
+	floatingCardY: number;
+	floatingCardHasSavedPosition: boolean;
+	floatingThemeMode: FloatingThemeMode;
+	autoTranslateClipboardOnOpen: boolean;
+	skipUrlAndCodeTranslation: boolean;
+	secretGuardEnabled: boolean;
+	saveFolder: string;
+	migratedFromFloatingCompanion: boolean;
+	pendingLegacyMigrationUnsetKeys: string[] | null;
 }
 
 export interface VoiceInfo {
@@ -239,6 +266,8 @@ export type HelperEvent =
 			x: number;
 			y: number;
 			hwnd: string;
+			isFloatingCard?: boolean;
+			hwndNum?: number;
 	  }
 	| {
 			type: "obsidian_content_rect_probe";
@@ -280,6 +309,7 @@ export type HelperEvent =
 			editability: Editability;
 			strategy: string;
 			isObsidian: boolean;
+			isFloatingCard?: boolean;
 	  }
 	| {
 			type: "retranslate_requested";
@@ -292,7 +322,7 @@ export type HelperEvent =
 	  }
 	| {
 			type: "open_settings";
-			tab?: "translation" | "screenshot" | "diagnostics";
+			tab?: "translation" | "screenshot" | "diagnostics" | "floating";
 	  }
 	| {
 			type: "replace_obsidian";
@@ -355,5 +385,28 @@ export type HelperEvent =
 			requestId: string;
 			ok: boolean;
 			path: string;
+	  }
+	| {
+			type: "floating_hotkey_fired";
+			fgProcess: string;
+			fgHwnd?: number;
+			clipboardExcluded: boolean;
+			hasRichFormat: boolean;
+			tick: number;
+	  }
+	| {
+			type: "floating_card_zoom";
+			hwnd: number;
+			delta: number;
+	  }
+	| {
+			type: "pin_to_floating_card";
+			token: string;
+			sourceText: string;
+			translatedText: string;
+			targetLanguage: string;
+			mode?: string;
+			isComplete?: boolean;
+			isTruncated?: boolean;
 	  }
 	| ({ type: "diagnostic" } & DiagnosticRecord);

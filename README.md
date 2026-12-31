@@ -54,8 +54,8 @@ A macOS & Windows global floating selection toolbar plugin for [Obsidian](https:
 ## Installation / 安装方式
 
 ### Option 1: From GitHub Releases (Recommended)
-1. Download `main.js`, `manifest.json`, `styles.css`, and `selection-helper.exe` from the latest Release.
-2. Place all 4 files into `<YourVault>/.obsidian/plugins/selection-assistant/`.
+1. Download `main.js`, `manifest.json`, `styles.css`, `floating-preload.cjs`, and `selection-helper.exe` (or `selection-helper-darwin` on macOS) from the latest Release.
+2. Place all downloaded files into `<YourVault>/.obsidian/plugins/selection-assistant/`.
 3. Restart or reload Obsidian and enable **Selection Assistant** in **Settings → Community Plugins**.
 
 ### Option 2: Build From Source (Windows or WSL)
@@ -68,7 +68,7 @@ npm install
 npm run typecheck
 npm test
 
-# Build all 4 artifacts (main.js, manifest.json, styles.css, selection-helper.exe) into ./dist
+# Build all release artifacts (main.js, manifest.json, styles.css, floating-preload.cjs, and platform helper binary) into ./dist
 npm run build
 
 # Or build directly into your local Obsidian vault plugin directory:
@@ -98,7 +98,7 @@ $env:OUT_DIR="C:\path\to\vault\.obsidian\plugins\selection-assistant"; npm run b
 npm run typecheck     # Strict TypeScript check (--noUnusedLocals --noUnusedParameters)
 npm test              # Run all 132 unit tests across 40 suites
 npm run build:helper  # Compile helper/*.cs -> dist/selection-helper.exe
-npm run build:plugin  # Bundle src/main.ts + copy manifest.json & styles.css -> dist/
+npm run build:plugin  # Bundle src/main.ts + copy manifest.json, styles.css & floating-preload.cjs -> dist/
 npm run build         # Full build (helper + plugin)
 ```
 

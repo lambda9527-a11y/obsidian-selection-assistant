@@ -464,7 +464,7 @@ private final class DragGripView: NSView {
 
 struct PillRestoreSnapshot {
     let wasVisible: Bool
-    let contextless: Bool
+    let displayMode: PillDisplayMode
     let userMoved: Bool
     let expanded: Bool
     let tokenId: String
@@ -603,7 +603,7 @@ final class ActionPillPanel: NonActivatingPanel {
     private var buttonOrder: [String] = ActionPillPanel.defaultButtonOrder
     private var hoverEnabled: Bool = true
     private var hoverMap: [String: String] = ActionPillPanel.createDefaultHoverMap()
-    private var contextless: Bool = false
+    private(set) var displayMode: PillDisplayMode = .standard
     private var expanded: Bool = false
     private var speaking: Bool = false
     private var copiedFeedback: Bool = false
@@ -779,7 +779,7 @@ final class ActionPillPanel: NonActivatingPanel {
     func applyHoverConfig(enabled: Bool, map: [String: String]) {
         hoverEnabled = enabled
         hoverMap = Self.normalizeHoverMap(map)
-        if speaking && isVisible && !contextless {
+        if speaking && isVisible && displayMode == .standard {
             reconcileSpeakingStopVisibility()
         } else if !hoverEnabled {
             closeHoverPopup(force: true)
@@ -831,14 +831,17 @@ final class ActionPillPanel: NonActivatingPanel {
 
     func setExpanded(_ nextExpanded: Bool) {
         let activeOrder = effectiveButtonOrder()
-        let next = activeOrder.count > Self.maxCollapsedButtons && nextExpanded
+        var next = activeOrder.count > maxCollapsedCount() && nextExpanded
+        if !next && speaking && isVisible && displayMode == .selectAllCompact && !isActionButtonShown("speak") {
+            next = true
+        }
         guard expanded != next else { return }
         expanded = next
         closeHoverPopup(force: true)
         updateExpandButtonVisual()
         relayout()
         refreshHoverIndicators()
-        if !expanded && speaking && isVisible && !contextless && !isActionButtonShown("speak") && hoverEnabled {
+        if !expanded && speaking && isVisible && displayMode == .standard && !isActionButtonShown("speak") && hoverEnabled {
             if let hostId = visibleHostForHoverTarget("speak") {
                 hoverPinnedForSpeaking = true
                 showHoverPopup(hostId: hostId, subActionId: "speak")
@@ -846,11 +849,14 @@ final class ActionPillPanel: NonActivatingPanel {
         }
     }
 
-    func showForOffer(tokenId: String, anchorCgRect: CGRect) {
+    func showForOffer(tokenId: String, anchorCgRect: CGRect, selectAllCompact: Bool = false) {
         speaking = false
-        resetShowState(tokenId: tokenId, contextless: false, expanded: false, userMoved: false, anchorCgRect: anchorCgRect)
+        let mode: PillDisplayMode = selectAllCompact ? .selectAllCompact : .standard
+        resetShowState(tokenId: tokenId, displayMode: mode, expanded: false, userMoved: false, anchorCgRect: anchorCgRect)
         updateSpeakButtonVisual()
+        updateCopyButtonVisual()
         relayout()
+        refreshHoverIndicators()
         let origin = ScreenCoords.placeNearAnchor(size: frame.size, anchorCgRect: anchorCgRect, preferAbove: true, gap: 10, margin: 8)
         showTopMostNoActivate(origin: origin)
     }
@@ -858,9 +864,10 @@ final class ActionPillPanel: NonActivatingPanel {
     func showForContextless(cgPoint: CGPoint) {
         speaking = false
         let anchor = CGRect(x: cgPoint.x, y: cgPoint.y, width: 4, height: 20)
-        resetShowState(tokenId: "", contextless: true, expanded: false, userMoved: false, anchorCgRect: anchor)
+        resetShowState(tokenId: "", displayMode: .contextless, expanded: false, userMoved: false, anchorCgRect: anchor)
         updateSpeakButtonVisual()
         relayout()
+        refreshHoverIndicators()
         let origin = ScreenCoords.placeNearAnchor(size: frame.size, anchorCgRect: anchor, preferAbove: true, gap: 10, margin: 8)
         showTopMostNoActivate(origin: origin)
     }
@@ -868,7 +875,7 @@ final class ActionPillPanel: NonActivatingPanel {
     func captureRestoreSnapshot() -> PillRestoreSnapshot {
         return PillRestoreSnapshot(
             wasVisible: isVisible,
-            contextless: contextless,
+            displayMode: displayMode,
             userMoved: hasUserMoved,
             expanded: expanded,
             tokenId: activeTokenId,
@@ -880,12 +887,13 @@ final class ActionPillPanel: NonActivatingPanel {
     func restoreSnapshot(_ snap: PillRestoreSnapshot?) {
         guard let snap = snap, snap.wasVisible else { return }
         activeTokenId = snap.tokenId
-        contextless = snap.contextless
+        displayMode = snap.displayMode
         expanded = snap.expanded
         hasUserMoved = snap.userMoved
         lastAnchorCgRect = snap.anchorCgRect
         updateExpandButtonVisual()
         relayout()
+        refreshHoverIndicators()
         let origin = ScreenCoords.clampOrigin(
             size: frame.size,
             preferred: snap.origin,
@@ -918,7 +926,7 @@ final class ActionPillPanel: NonActivatingPanel {
         autoCloseAfterCopy = true
         updateCopyButtonVisual()
 
-        if copyTriggeredFromHover && !copyHoverHostId.isEmpty && !expanded {
+        if copyTriggeredFromHover && !copyHoverHostId.isEmpty && !expanded && displayMode == .standard {
             hoverPinnedForCopyToast = true
             showHoverPopup(hostId: copyHoverHostId, subActionId: "copy")
         }
@@ -954,9 +962,9 @@ final class ActionPillPanel: NonActivatingPanel {
 
     // MARK: Internal Layout & State
 
-    private func resetShowState(tokenId: String, contextless: Bool, expanded: Bool, userMoved: Bool, anchorCgRect: CGRect) {
+    private func resetShowState(tokenId: String, displayMode: PillDisplayMode, expanded: Bool, userMoved: Bool, anchorCgRect: CGRect) {
         activeTokenId = tokenId
-        self.contextless = contextless
+        self.displayMode = displayMode
         self.expanded = expanded
         self.hasUserMoved = userMoved
         self.lastAnchorCgRect = anchorCgRect
@@ -981,7 +989,23 @@ final class ActionPillPanel: NonActivatingPanel {
     }
 
     private func effectiveButtonOrder() -> [String] {
-        return contextless ? Self.contextlessOrder : buttonOrder
+        switch displayMode {
+        case .contextless:
+            return Self.contextlessOrder
+        case .selectAllCompact:
+            return ["translate", "optimize_prompt"] + buttonOrder.filter { $0 != "translate" && $0 != "optimize_prompt" }
+        case .standard:
+            return buttonOrder
+        }
+    }
+
+    private func maxCollapsedCount() -> Int {
+        switch displayMode {
+        case .selectAllCompact:
+            return 2
+        case .contextless, .standard:
+            return Self.maxCollapsedButtons
+        }
     }
 
     private func isActionButtonShown(_ actionId: String) -> Bool {
@@ -1019,8 +1043,9 @@ final class ActionPillPanel: NonActivatingPanel {
         var x = afterGripX + 1 + sepGap
 
         let order = effectiveButtonOrder()
-        let hasOverflow = order.count > Self.maxCollapsedButtons
-        let visibleCount = (!hasOverflow || expanded) ? order.count : Self.maxCollapsedButtons
+        let maxCollapsed = maxCollapsedCount()
+        let hasOverflow = order.count > maxCollapsed
+        let visibleCount = (!hasOverflow || expanded) ? order.count : maxCollapsed
 
         for i in 0..<visibleCount {
             let id = order[i]
@@ -1069,7 +1094,7 @@ final class ActionPillPanel: NonActivatingPanel {
     }
 
     private func updateExpandButtonVisual() {
-        let hiddenCount = max(0, effectiveButtonOrder().count - Self.maxCollapsedButtons)
+        let hiddenCount = max(0, effectiveButtonOrder().count - maxCollapsedCount())
         if expanded {
             expandBtn.title = "«"
             expandBtn.toolTip = "收起扩展选项"
@@ -1152,8 +1177,11 @@ final class ActionPillPanel: NonActivatingPanel {
 
     private func effectiveHoverSubAction(for hostId: String) -> String? {
         guard hoverEnabled, !expanded else { return nil }
+        if displayMode == .selectAllCompact {
+            return nil
+        }
         guard let sub = hoverMap[hostId], !sub.isEmpty, sub != hostId else { return nil }
-        if contextless && !(sub == "screenshot" || sub == "screenshot_translate") {
+        if displayMode == .contextless && !(sub == "screenshot" || sub == "screenshot_translate") {
             return nil
         }
         if isActionButtonShown(sub) {
@@ -1313,7 +1341,7 @@ final class ActionPillPanel: NonActivatingPanel {
     }
 
     private func reconcileSpeakingStopVisibility() {
-        guard speaking, isVisible, !contextless else { return }
+        guard speaking, isVisible, displayMode == .standard else { return }
         if isActionButtonShown("speak") {
             if hoverPinnedForSpeaking || (hoverPopup.isVisible && hoverPopup.actionId == "speak") {
                 closeHoverPopup(force: true)
@@ -1397,7 +1425,7 @@ final class ActionPillPanel: NonActivatingPanel {
         dragCandidate = false
         isDragging = false
         dragFromGrip = false
-        if wasDragging && hoverPinnedForSpeaking && speaking && isVisible && !contextless && !expanded && !isActionButtonShown("speak") && hoverEnabled {
+        if wasDragging && hoverPinnedForSpeaking && speaking && isVisible && displayMode == .standard && !expanded && !isActionButtonShown("speak") && hoverEnabled {
             if let hostId = visibleHostForHoverTarget("speak") {
                 showHoverPopup(hostId: hostId, subActionId: "speak")
             }

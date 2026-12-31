@@ -13,6 +13,19 @@ import { corsSafeFetch } from "./http.ts";
 import { LANGUAGES } from "./languages.ts";
 import type SelectionAssistantPlugin from "./main.ts";
 import { listModels } from "./models.ts";
+import { CARD_BASE_HEIGHT, CARD_BASE_WIDTH } from "./floating/cursor-position.ts";
+import {
+	formatKeyboardEventToHotkey,
+	hotkeysShareChord,
+	parseHotkeySpec as parseFloatingHotkeySpec,
+} from "./floating/hotkey.ts";
+import { groupModelsByProvider, parseAvailableModelsPayload } from "./floating/models.ts";
+import {
+	TEXT_ZOOM_DEFAULT_PCT,
+	TEXT_ZOOM_MAX_PCT,
+	TEXT_ZOOM_MIN_PCT,
+	clampTranslatedTextScalePct,
+} from "./floating/text-zoom.ts";
 import {
 	getSkinsForCategory,
 	resolveActiveSkinPreset,
@@ -31,6 +44,7 @@ import {
 import {
 	clampScale,
 	DEFAULT_BLACKLIST,
+	DEFAULT_BYPASS_PROCESSES,
 	DEFAULT_TOOLBAR_HOVER_MAP,
 	DEFAULT_TOOLBAR_ORDER,
 	MAX_FONT_SCALE,
@@ -73,9 +87,12 @@ import type {
 	ApiFormat,
 	CustomTranslationSkill,
 	CustomTtsModelEntry,
+	FloatingThemeMode,
+	ReasoningEffort,
 	SelectionAssistantSettings,
 	ToolbarButtonId,
 	ToolbarHoverMap,
+	WindowAllocationPolicy,
 } from "./types.ts";
 
 interface ModelScan {
@@ -170,10 +187,16 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 	private saveDirSetting?: Setting;
 	private saveDirText?: TextComponent;
 	private activeSolarSeason: SolarSeason = "all";
-	private recordingHotkeyTarget: "screenshot" | "screenshot_translate" | null = null;
+	private recordingHotkeyTarget: "screenshot" | "screenshot_translate" | "floating" | null = null;
 	private unsubscribeDiag?: () => void;
 	private unsubscribeUiPrefs?: () => void;
 	private unsubscribeTtsDl?: () => void;
+	private unsubscribeModelCatalog?: () => void;
+	private floatingTextScaleSetting?: Setting;
+	private floatingTextScaleSlider?: SliderComponent;
+	private floatingCardSizeDescEl?: HTMLElement;
+	private floatingCardPosDescEl?: HTMLElement;
+	private floatingHotkeyStatusEl?: HTMLElement;
 	private ttsEngineDropdown?: DropdownComponent;
 	private ttsStatusBannerEl?: HTMLElement;
 	private ttsStatusSubEl?: HTMLElement;
@@ -229,6 +252,8 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 		this.unsubscribeUiPrefs = undefined;
 		this.unsubscribeTtsDl?.();
 		this.unsubscribeTtsDl = undefined;
+		this.unsubscribeModelCatalog?.();
+		this.unsubscribeModelCatalog = undefined;
 	}
 
 	private clearTabDomRefs(): void {
@@ -239,6 +264,11 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 		this.modelText = undefined;
 		this.modelDropdown = undefined;
 		this.modelStatusEl = undefined;
+		this.floatingTextScaleSetting = undefined;
+		this.floatingTextScaleSlider = undefined;
+		this.floatingCardSizeDescEl = undefined;
+		this.floatingCardPosDescEl = undefined;
+		this.floatingHotkeyStatusEl = undefined;
 		this.diagContainer = undefined;
 		this.toolbarScaleSetting = undefined;
 		this.toolbarScaleSlider = undefined;
@@ -363,6 +393,11 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 	}
 
 	private async scanModels(force = false): Promise<void> {
+		void this.plugin.refreshAvailableModels({ force, silent: true }).then(() => {
+			if (this.isVisible && this.activeTab === "translation") {
+				this.renderModels();
+			}
+		});
 		let ep;
 		try {
 			ep = this.plugin.getEndpoint();
@@ -408,28 +443,62 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 		const statusEl = this.modelStatusEl;
 		if (!dd || !statusEl) return;
 		const { key, models, pending, error, notice } = this.scan;
+		const catalog = this.plugin.getModelCatalog();
 		const current = this.plugin.settings.model;
-		dd.selectEl.empty();
+		const sel = dd.selectEl;
+		sel.empty();
+		const catalogMap = new Map(catalog.models.map((m) => [m.id, m]));
+		const parsed =
+			models.length > 0 && catalogMap.size > 0
+				? models.map(
+						(id) =>
+							catalogMap.get(id) ??
+							parseAvailableModelsPayload([id], this.plugin.settings.apiFormat)[0],
+					).filter(Boolean)
+				: parseAvailableModelsPayload(models, this.plugin.settings.apiFormat);
 		dd.addOption("", pending ? "正在扫描…" : `从 ${models.length} 个模型中选择`);
-		for (const id of models) dd.addOption(id, id);
+		const groups = groupModelsByProvider(parsed);
+		const useGroups = groups.length > 1 || (groups.length === 1 && groups[0].provider !== "Other");
+		for (const g of groups) {
+			const container: HTMLElement = useGroups
+				? (() => {
+						const og = sel.ownerDocument.createElement("optgroup");
+						og.label = `${g.provider} (${g.models.length})`;
+						sel.appendChild(og);
+						return og;
+					})()
+				: sel;
+			for (const m of g.models) {
+				const opt = sel.ownerDocument.createElement("option");
+				opt.value = m.id;
+				opt.textContent = m.displayName && m.displayName !== m.id ? `${m.id} — ${m.displayName}` : m.id;
+				container.appendChild(opt);
+			}
+		}
 		dd.setValue(models.includes(current) ? current : "");
 		dd.setDisabled(pending);
-		dd.selectEl.toggle(pending || models.length > 0);
+		sel.toggle(pending || models.length > 0);
 		statusEl.removeClass("mod-warning");
+		const missingDiag = this.plugin.getMissingSecretDiagnostic();
+		const missingHint = missingDiag
+			? `（提示：Keychain 中未找到 Secret ID "${missingDiag.missingId}"${missingDiag.availableIds.length ? `；可用：${missingDiag.availableIds.join(", ")}` : ""}）`
+			: "";
 		if (pending) {
 			statusEl.setText("正在扫描服务端可用模型…");
 		} else if (notice) {
-			statusEl.setText(notice);
+			statusEl.setText(`${notice}${missingHint}`);
+			if (missingDiag) statusEl.addClass("mod-warning");
 		} else if (error) {
-			statusEl.setText(`获取模型列表失败：${error}`);
+			statusEl.setText(`获取模型列表失败：${error}${missingHint}`);
 			statusEl.addClass("mod-warning");
 		} else if (!key) {
-			statusEl.setText("");
+			statusEl.setText(missingHint);
+			if (missingDiag) statusEl.addClass("mod-warning");
 		} else if (models.length === 0) {
-			statusEl.setText("服务端未返回模型列表，请手动输入模型名称。");
+			statusEl.setText(`服务端未返回模型列表，请手动输入模型名称。${missingHint}`);
 		} else {
 			const extra = current && !models.includes(current) ? `（当前模型 “${current}” 不在列表中）` : "";
-			statusEl.setText(`已发现 ${models.length} 个可用模型。${extra}`);
+			statusEl.setText(`已发现 ${models.length} 个可用模型。${extra}${missingHint}`);
 		}
 	}
 
@@ -529,6 +598,11 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 			}
 		});
 		this.unsubscribeTtsDl = this.plugin.ttsDownloader.onChange(() => this.handleTtsDownloadTick());
+		this.unsubscribeModelCatalog = this.plugin.subscribeModelCatalog(() => {
+			if (this.activeTab === "floating") {
+				this.syncFloatingLiveStatus();
+			}
+		});
 	}
 
 	private selectTab(id: SettingsTabId, opts?: { focusTab?: boolean; scrollTop?: boolean }): void {
@@ -660,6 +734,9 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 			case "appearance":
 				this.renderAppearanceTab(panel);
 				break;
+			case "floating":
+				this.renderFloatingTab(panel);
+				break;
 			case "translation":
 				this.renderTranslationTab(panel);
 				break;
@@ -689,6 +766,14 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 		);
 		this.addHelperToggle(panel, "划词拖选触发", "按住鼠标左键拖动选中文本后弹出工具栏。", "dragEnabled");
 		this.addHelperToggle(panel, "双击选中触发", "双击选中单词/词组后弹出工具栏（自动兼容三击选段）。", "dblClickEnabled");
+		this.addHelperToggle(
+			panel,
+			IS_MAC ? "输入框全选触发（⌘+A 精简浮栏）" : "输入框全选触发（Ctrl+A 精简浮栏）",
+			IS_MAC
+				? "在任意应用或 Obsidian 的可编辑输入框/对话框内按 ⌘+A 全选已输入文本时弹出精简工具栏，仅直接展示「翻译」与「提示词优化」（其余按钮折叠在 » 中）；网页正文、终端与空输入框不会误触发，鼠标划选与双击仍保持原布局。"
+				: "在任意应用或 Obsidian 的可编辑输入框/对话框内按 Ctrl+A 全选已输入文本时弹出精简工具栏，仅直接展示「翻译」与「提示词优化」（其余按钮折叠在 » 中）；网页正文、终端与空输入框不会误触发，鼠标划选与双击仍保持原布局。",
+			"selectAllToolbarEnabled",
+		);
 		this.addHelperToggle(
 			panel,
 			IS_MAC
@@ -857,14 +942,9 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 							this.setHotkeyStatus(spec.error || "快捷键格式无效", true);
 							return;
 						}
-						if (
-							s.screenshotTranslateHotkey &&
-							spec.normalized.toLowerCase() === s.screenshotTranslateHotkey.toLowerCase()
-						) {
-							this.setHotkeyStatus(
-								`不能与截图翻译快捷键（${s.screenshotTranslateHotkey}）冲突，请先修改或清空其中之一`,
-								true,
-							);
+						const conflict = this.findCollidingGlobalHotkey(spec, "screenshot");
+						if (conflict) {
+							this.setHotkeyStatus(`不能与${conflict}冲突，请先修改或清空其中之一`, true);
 							return;
 						}
 						s.screenshotHotkey = spec.normalized;
@@ -886,14 +966,9 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 						this.setHotkeyStatus(spec.error || "请包含修饰键与主键", true);
 						return;
 					}
-					if (
-						s.screenshotTranslateHotkey &&
-						spec.normalized.toLowerCase() === s.screenshotTranslateHotkey.toLowerCase()
-					) {
-						this.setHotkeyStatus(
-							`不能与截图翻译快捷键（${s.screenshotTranslateHotkey}）冲突，请换一个组合键`,
-							true,
-						);
+					const conflict = this.findCollidingGlobalHotkey(spec, "screenshot");
+					if (conflict) {
+						this.setHotkeyStatus(`不能与${conflict}冲突，请换一个组合键`, true);
 						return;
 					}
 					s.screenshotHotkey = spec.normalized;
@@ -917,8 +992,17 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 			.addButton((btn) =>
 				btn.setButtonText("恢复默认").onClick(async () => {
 					this.stopHotkeyRecording("", "screenshot");
+					const defaultSpec = parseHotkeySpec(DEFAULT_SCREENSHOT_HOTKEY);
+					const conflict = this.findCollidingGlobalHotkey(defaultSpec, "screenshot");
+					if (conflict && conflict.startsWith("全局悬浮窗热键")) {
+						this.setHotkeyStatus(`恢复失败：${DEFAULT_SCREENSHOT_HOTKEY} 当前已被${conflict}占用`, true);
+						return;
+					}
 					s.screenshotHotkey = DEFAULT_SCREENSHOT_HOTKEY;
-					if (s.screenshotTranslateHotkey.toLowerCase() === DEFAULT_SCREENSHOT_HOTKEY.toLowerCase()) {
+					if (
+						s.screenshotTranslateHotkey &&
+						hotkeysShareChord(defaultSpec, parseOptionalHotkeySpec(s.screenshotTranslateHotkey))
+					) {
 						s.screenshotTranslateHotkey = "";
 						translateHotkeyText?.setValue("");
 						this.setTranslateHotkeyStatus("因与默认截图快捷键冲突已自动清空禁用", true);
@@ -977,13 +1061,12 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 							this.setTranslateHotkeyStatus(spec.error || "快捷键格式无效", true);
 							return;
 						}
-						const activeShotHotkey = (s.screenshotHotkey || DEFAULT_SCREENSHOT_HOTKEY).toLowerCase();
-						if (spec.normalized && spec.normalized.toLowerCase() === activeShotHotkey) {
-							this.setTranslateHotkeyStatus(
-								`不能与普通截图快捷键（${s.screenshotHotkey || DEFAULT_SCREENSHOT_HOTKEY}）相同，请更换组合键`,
-								true,
-							);
-							return;
+						if (spec.normalized) {
+							const conflict = this.findCollidingGlobalHotkey(spec, "screenshot_translate");
+							if (conflict) {
+								this.setTranslateHotkeyStatus(`不能与${conflict}相同，请更换组合键`, true);
+								return;
+							}
 						}
 						s.screenshotTranslateHotkey = spec.normalized;
 						this.setTranslateHotkeyStatus(
@@ -1007,12 +1090,9 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 						this.setTranslateHotkeyStatus(spec.error || "请包含修饰键与主键", true);
 						return;
 					}
-					const activeShotHotkey = (s.screenshotHotkey || DEFAULT_SCREENSHOT_HOTKEY).toLowerCase();
-					if (spec.normalized.toLowerCase() === activeShotHotkey) {
-						this.setTranslateHotkeyStatus(
-							`不能与普通截图快捷键（${s.screenshotHotkey || DEFAULT_SCREENSHOT_HOTKEY}）相同，请换一个组合键`,
-							true,
-						);
+					const conflict = this.findCollidingGlobalHotkey(spec, "screenshot_translate");
+					if (conflict) {
+						this.setTranslateHotkeyStatus(`不能与${conflict}相同，请换一个组合键`, true);
 						return;
 					}
 					s.screenshotTranslateHotkey = spec.normalized;
@@ -1427,6 +1507,414 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 		this.renderSkinGallery();
 	}
 
+	private syncFloatingLiveStatus(): void {
+		const s = this.plugin.settings;
+		if (this.floatingTextScaleSetting && this.floatingTextScaleSlider) {
+			const clamped = clampTranslatedTextScalePct(s.translationTextScalePct);
+			this.floatingTextScaleSetting.setName(`译文字号缩放：${clamped}%`);
+			this.floatingTextScaleSlider.setValue(clamped);
+		}
+		if (this.floatingCardSizeDescEl) {
+			this.floatingCardSizeDescEl.setText(
+				s.floatingCardCustomSize
+					? `当前已记忆自定义尺寸：${s.floatingCardWidth} × ${s.floatingCardHeight} px`
+					: `当前使用默认尺寸：${CARD_BASE_WIDTH} × ${CARD_BASE_HEIGHT} px`,
+			);
+		}
+		if (this.floatingCardPosDescEl) {
+			this.floatingCardPosDescEl.setText(
+				s.floatingCardHasSavedPosition
+					? `当前已记忆位置：(${s.floatingCardX}, ${s.floatingCardY})`
+					: "当前模式：每次在鼠标光标旁打开",
+			);
+		}
+	}
+
+	private findCollidingGlobalHotkey(
+		spec: { valid: boolean; ctrl: boolean; alt: boolean; shift: boolean; win: boolean; vk: number },
+		exclude: "floating" | "screenshot" | "screenshot_translate",
+	): string | null {
+		if (!spec.valid || spec.vk <= 0) return null;
+		const s = this.plugin.settings;
+		if (exclude !== "floating") {
+			const floatRaw = s.globalHotkey || "Alt+A";
+			const floatSpec = parseFloatingHotkeySpec(floatRaw);
+			if (hotkeysShareChord(spec, floatSpec)) {
+				return `全局悬浮窗热键（${floatSpec.normalized || floatRaw}）`;
+			}
+		}
+		if (exclude !== "screenshot") {
+			const shotRaw = s.screenshotHotkey || DEFAULT_SCREENSHOT_HOTKEY;
+			const shotSpec = parseHotkeySpec(shotRaw);
+			if (hotkeysShareChord(spec, shotSpec)) {
+				return `普通截图快捷键（${shotSpec.normalized || shotRaw}）`;
+			}
+		}
+		if (exclude !== "screenshot_translate" && s.screenshotTranslateHotkey?.trim()) {
+			const transRaw = s.screenshotTranslateHotkey.trim();
+			const transSpec = parseOptionalHotkeySpec(transRaw);
+			if (hotkeysShareChord(spec, transSpec)) {
+				return `截图翻译快捷键（${transSpec.normalized || transRaw}）`;
+			}
+		}
+		return null;
+	}
+
+	private updateFloatingHotkeyStatus(raw: string): { ok: boolean; normalized: string } {
+		const el = this.floatingHotkeyStatusEl;
+		const spec = parseFloatingHotkeySpec(raw || "Alt+A");
+		if (!spec.valid) {
+			if (el) {
+				el.setText(`快捷键无效：“${raw}” — 需要 Ctrl/Alt/Win 修饰键+主键（例如 Alt+A）或功能键。`);
+				el.addClass("mod-warning");
+			}
+			return { ok: false, normalized: "" };
+		}
+		const conflict = this.findCollidingGlobalHotkey(spec, "floating");
+		if (conflict) {
+			if (el) {
+				el.setText(`冲突拦截：不能与${conflict}相同，请更换组合键！`);
+				el.addClass("mod-warning");
+			}
+			return { ok: false, normalized: "" };
+		}
+		if (el) {
+			el.removeClass("mod-warning");
+			el.setText(`已规范化：${spec.normalized}（VK 0x${spec.vk.toString(16).toUpperCase()}）`);
+		}
+		return { ok: true, normalized: spec.normalized };
+	}
+
+	private renderFloatingTab(containerEl: HTMLElement): void {
+		const s = this.plugin.settings;
+
+		new Setting(containerEl).setName("全局剪贴板悬浮窗与右侧栏").setHeading();
+
+		const quickRow = new Setting(containerEl)
+			.setName("快捷操作")
+			.setDesc("随时打开右侧栏多标签页、新建并行悬浮窗或清理未钉住窗口。");
+		quickRow
+			.addButton((b) =>
+				b.setButtonText("打开右侧栏").onClick(() => {
+					void this.plugin.activateRightSidebarView({ focusInput: true });
+				}),
+			)
+			.addButton((b) =>
+				b.setButtonText("新建悬浮窗").onClick(() => {
+					void this.plugin.spawnParallelFloatingCard({ isIncognito: false });
+				}),
+			)
+			.addButton((b) =>
+				b.setButtonText("关闭未钉住").onClick(() => {
+					this.plugin.desktopFloating?.closeAllUnpinnedCards();
+				}),
+			);
+
+		new Setting(containerEl)
+			.setName("启用全局剪贴板悬浮窗热键")
+			.setDesc("开启后，在任意应用按全局热键（默认 Alt+A）呼出或收起独立无边框悬浮翻译卡。")
+			.addToggle((t) =>
+				t.setValue(s.globalHotkeyEnabled).onChange(async (val) => {
+					s.globalHotkeyEnabled = val;
+					await this.plugin.saveSettings();
+					this.plugin.syncHelperState();
+				}),
+			);
+
+		new Setting(containerEl)
+			.setName("在本 Vault 中启用全局热键")
+			.setDesc("多库同时打开时，可在辅助库关闭此项避免重复抢占 Alt+A。")
+			.addToggle((t) =>
+				t.setValue(s.enableGlobalHotkeyInThisVault).onChange(async (val) => {
+					s.enableGlobalHotkeyInThisVault = val;
+					await this.plugin.saveSettings();
+					this.plugin.syncHelperState();
+				}),
+			);
+
+		let floatingHotkeyText: TextComponent | undefined;
+		const hotkeySetting = new Setting(containerEl)
+			.setName("全局悬浮窗热键")
+			.setDesc("默认 Alt+A（自动与截图快捷键及截图翻译快捷键做双向冲突拦截）。")
+			.addText((t) => {
+				floatingHotkeyText = t;
+				t.setPlaceholder("Alt+A")
+					.setValue(s.globalHotkey)
+					.onChange((val) => {
+						this.updateFloatingHotkeyStatus(val);
+					});
+				t.inputEl.addEventListener("focus", () => {
+					this.plugin.setHotkeyCapturePaused(true);
+				});
+				t.inputEl.addEventListener("blur", async () => {
+					if (this.recordingHotkeyTarget === "floating") {
+						this.stopHotkeyRecording("", "floating");
+					} else {
+						this.plugin.setHotkeyCapturePaused(false);
+					}
+					const check = this.updateFloatingHotkeyStatus(t.getValue());
+					if (check.ok) {
+						s.globalHotkey = check.normalized;
+						t.setValue(check.normalized);
+						await this.plugin.saveSettings();
+						this.plugin.syncHelperState();
+						this.updateFloatingHotkeyStatus(s.globalHotkey);
+					} else {
+						t.setValue(s.globalHotkey);
+					}
+				});
+				t.inputEl.addEventListener("keydown", async (ev) => {
+					if (this.recordingHotkeyTarget === "floating") {
+						ev.preventDefault();
+						ev.stopPropagation();
+						if (ev.key === "Escape") {
+							this.stopHotkeyRecording("已取消录入", "floating");
+							t.setValue(s.globalHotkey);
+							this.updateFloatingHotkeyStatus(s.globalHotkey);
+							return;
+						}
+						const combo = formatKeyboardEventToHotkey(ev);
+						if (!combo) return;
+						const check = this.updateFloatingHotkeyStatus(combo);
+						if (!check.ok) return;
+						s.globalHotkey = check.normalized;
+						t.setValue(check.normalized);
+						this.stopHotkeyRecording(`已录入并生效：${check.normalized}`, "floating");
+						await this.plugin.saveSettings();
+						this.plugin.syncHelperState();
+						return;
+					}
+					if (ev.key === "Enter") {
+						ev.preventDefault();
+						t.inputEl.blur();
+					}
+				});
+			})
+			.addButton((btn) =>
+				btn.setButtonText("按键录入").onClick(() => {
+					this.startHotkeyRecording("floating");
+					floatingHotkeyText?.inputEl.focus();
+					if (this.floatingHotkeyStatusEl) {
+						this.floatingHotkeyStatusEl.removeClass("mod-warning");
+						this.floatingHotkeyStatusEl.setText("请直接按下目标组合键（按 Esc 取消）…");
+					}
+				}),
+			)
+			.addExtraButton((btn) =>
+				btn
+					.setIcon("rotate-ccw")
+					.setTooltip("恢复默认 Alt+A")
+					.onClick(async () => {
+						this.stopHotkeyRecording("", "floating");
+						const check = this.updateFloatingHotkeyStatus("Alt+A");
+						if (!check.ok) return;
+						s.globalHotkey = "Alt+A";
+						await this.plugin.saveSettings();
+						this.plugin.syncHelperState();
+						if (this.isVisible && this.activeTab === "floating") {
+							this.renderActiveTab();
+						}
+					}),
+			);
+		this.floatingHotkeyStatusEl = hotkeySetting.descEl.createDiv({ cls: "sa-model-status" });
+		this.updateFloatingHotkeyStatus(s.globalHotkey);
+
+		new Setting(containerEl)
+			.setName("Helper 不可用时启用 Electron globalShortcut 回退")
+			.setDesc("仅在原生 Helper 未运行或非 Windows 环境时使用 Electron 快捷键作为兜底。")
+			.addToggle((t) =>
+				t.setValue(s.fallbackElectronGlobalShortcut).onChange(async (val) => {
+					s.fallbackElectronGlobalShortcut = val;
+					await this.plugin.saveSettings();
+					this.plugin.syncHelperState();
+				}),
+			);
+
+		new Setting(containerEl).setName("窗口策略与安全").setHeading();
+
+		new Setting(containerEl)
+			.setName("多开窗口分配策略")
+			.setDesc("smart-multi 会优先复用空闲未钉住卡片并在冲突/钉住/无痕时新开；always-new 每次都开新窗口。")
+			.addDropdown((d) =>
+				d
+					.addOption("smart-multi", "智能多开（smart-multi）")
+					.addOption("always-new", "总是新开（always-new）")
+					.setValue(s.windowAllocationPolicy)
+					.onChange(async (val) => {
+						s.windowAllocationPolicy = val as WindowAllocationPolicy;
+						await this.plugin.saveSettings();
+					}),
+			);
+
+		new Setting(containerEl)
+			.setName("最大并发悬浮窗数量")
+			.setDesc("范围 1–20；超过上限时会保护已打开窗口并提示（Alt+Shift+N 仍可强制新开）。")
+			.addSlider((sl) =>
+				sl
+					.setLimits(1, 20, 1)
+					.setDynamicTooltip()
+					.setValue(s.maxConcurrentWindows)
+					.onChange(async (val) => {
+						s.maxConcurrentWindows = Math.max(1, Math.min(20, Math.round(val)));
+						await this.plugin.saveSettings();
+					}),
+			);
+
+		new Setting(containerEl)
+			.setName("新开悬浮窗默认钉住置顶")
+			.setDesc("启用后新建悬浮窗默认处于 Pin 状态，不会被重复 Alt+A 自动收起。")
+			.addToggle((t) =>
+				t.setValue(s.defaultPinned).onChange(async (val) => {
+					s.defaultPinned = val;
+					await this.plugin.saveSettings();
+				}),
+			);
+
+		new Setting(containerEl)
+			.setName("默认显示双语对照")
+			.setDesc("启用后悬浮窗与右侧栏新会话默认展开原文对照块。")
+			.addToggle((t) =>
+				t.setValue(s.defaultBilingual).onChange(async (val) => {
+					s.defaultBilingual = val;
+					await this.plugin.saveSettings();
+				}),
+			);
+
+		new Setting(containerEl)
+			.setName("唤起时自动翻译剪贴板")
+			.setDesc("关闭后按 Alt+A 只弹出空卡片等待手动粘贴或输入。")
+			.addToggle((t) =>
+				t.setValue(s.autoTranslateClipboardOnOpen).onChange(async (val) => {
+					s.autoTranslateClipboardOnOpen = val;
+					await this.plugin.saveSettings();
+				}),
+			);
+
+		new Setting(containerEl)
+			.setName("默认跳过 URL 与代码块翻译")
+			.setDesc("剪贴板内容是纯 URL 或完整代码块时直接原样格式化展示，不浪费 Token。")
+			.addToggle((t) =>
+				t.setValue(s.skipUrlAndCodeTranslation).onChange(async (val) => {
+					s.skipUrlAndCodeTranslation = val;
+					await this.plugin.saveSettings();
+				}),
+			);
+
+		new Setting(containerEl)
+			.setName("启用剪贴板 3 层密钥安全守卫")
+			.setDesc("拦截 OS 标记的敏感剪贴板内容、PEM 私钥、API Key、JWT 与高熵令牌。")
+			.addToggle((t) =>
+				t.setValue(s.secretGuardEnabled).onChange(async (val) => {
+					s.secretGuardEnabled = val;
+					await this.plugin.saveSettings();
+				}),
+			);
+
+		new Setting(containerEl).setName("外观、字号与尺寸/位置记忆").setHeading();
+
+		new Setting(containerEl)
+			.setName("悬浮窗主题")
+			.setDesc("独立控制桌面悬浮窗的明暗主题。")
+			.addDropdown((d) =>
+				d
+					.addOption("system", "跟随系统（system）")
+					.addOption("dark", "深色（dark）")
+					.addOption("light", "浅色（light）")
+					.setValue(s.floatingThemeMode)
+					.onChange(async (val) => {
+						await this.plugin.setFloatingThemeMode(val as FloatingThemeMode);
+					}),
+			);
+
+		new Setting(containerEl)
+			.setName("默认界面与窗口缩放 (%)")
+			.setDesc("范围 70%–200%，控制新建悬浮窗与右侧栏的初始缩放比例。")
+			.addSlider((sl) =>
+				sl
+					.setLimits(70, 200, 5)
+					.setDynamicTooltip()
+					.setValue(s.defaultFontScalePct)
+					.onChange(async (val) => {
+						s.defaultFontScalePct = Math.max(70, Math.min(200, Math.round(val)));
+						await this.plugin.saveSettings();
+					}),
+			);
+
+		const textScaleSetting = new Setting(containerEl)
+			.setName(`译文字号缩放：${clampTranslatedTextScalePct(s.translationTextScalePct)}%`)
+			.setDesc("范围 80%–200%，与悬浮窗右下角 Aa 调光器实时双向同步。")
+			.addSlider((sl) => {
+				this.floatingTextScaleSlider = sl;
+				sl.setLimits(TEXT_ZOOM_MIN_PCT, TEXT_ZOOM_MAX_PCT, 5)
+					.setDynamicTooltip()
+					.setValue(clampTranslatedTextScalePct(s.translationTextScalePct))
+					.onChange(async (val) => {
+						const applied = await this.plugin.setTranslationTextScalePct(val);
+						textScaleSetting.setName(`译文字号缩放：${applied}%`);
+					});
+			})
+			.addExtraButton((btn) =>
+				btn
+					.setIcon("rotate-ccw")
+					.setTooltip("重置为 100%")
+					.onClick(async () => {
+						await this.plugin.setTranslationTextScalePct(TEXT_ZOOM_DEFAULT_PCT);
+						this.syncFloatingLiveStatus();
+					}),
+			);
+		this.floatingTextScaleSetting = textScaleSetting;
+
+		const sizeSetting = new Setting(containerEl)
+			.setName("悬浮窗尺寸记忆")
+			.addButton((b) =>
+				b.setButtonText(`重置尺寸 (${CARD_BASE_WIDTH} × ${CARD_BASE_HEIGHT})`).onClick(async () => {
+					await this.plugin.resetFloatingCardSize();
+					this.syncFloatingLiveStatus();
+				}),
+			);
+		this.floatingCardSizeDescEl = sizeSetting.descEl.createDiv({ cls: "sa-model-status" });
+
+		const posSetting = new Setting(containerEl)
+			.setName("悬浮窗位置记忆")
+			.addButton((b) =>
+				b.setButtonText("重置位置（下次在光标旁打开）").onClick(async () => {
+					await this.plugin.resetFloatingCardPosition();
+					this.syncFloatingLiveStatus();
+				}),
+			);
+		this.floatingCardPosDescEl = posSetting.descEl.createDiv({ cls: "sa-model-status" });
+		this.syncFloatingLiveStatus();
+
+		new Setting(containerEl).setName("进程放行与 Vault 保存").setHeading();
+
+		new Setting(containerEl)
+			.setName("全局热键放行进程（Bypass）")
+			.setDesc("每行或逗号分隔填写进程名（如 blender），当这些软件处于前台时直接放行 Alt+A 给软件本身。")
+			.addTextArea((ta) => {
+				ta.setPlaceholder(DEFAULT_BYPASS_PROCESSES.join("\n"))
+					.setValue(s.bypassProcesses.join("\n"))
+					.onChange(async (val) => {
+						const parts = val.split(/[\r\n,;]+/);
+						s.bypassProcesses = normalizeProcessList(parts);
+						await this.plugin.saveSettings();
+						this.plugin.syncHelperState();
+					});
+				ta.inputEl.rows = 3;
+			});
+
+		new Setting(containerEl)
+			.setName("译文保存目录（Vault 相对路径）")
+			.setDesc("点击悬浮窗或右侧栏 Save 按钮时将译文 Markdown 保存到此文件夹。")
+			.addText((t) => {
+				t.setPlaceholder("inbox")
+					.setValue(s.saveFolder)
+					.onChange(async (val) => {
+						s.saveFolder = val.trim() || "inbox";
+						await this.plugin.saveSettings();
+					});
+			});
+	}
+
 	private renderTranslationTab(containerEl: HTMLElement): void {
 		const s = this.plugin.settings;
 		const isOpenAI = s.apiFormat === "openai";
@@ -1546,10 +2034,12 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 					d
 						.addOption("none", "Off (最快)")
 						.addOption("low", "Low")
+						.addOption("medium", "Medium")
+						.addOption("high", "High")
 						.addOption("default", "Server default")
 						.setValue(s.reasoningEffort ?? "none")
 						.onChange(async (val) => {
-							s.reasoningEffort = val as "none" | "low" | "default";
+							s.reasoningEffort = val as ReasoningEffort;
 							await this.plugin.saveSettings();
 						}),
 				);
@@ -3218,7 +3708,7 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 		this.translateHotkeyStatusEl.toggleClass("mod-warning", warn);
 	}
 
-	private startHotkeyRecording(target: "screenshot" | "screenshot_translate"): void {
+	private startHotkeyRecording(target: "screenshot" | "screenshot_translate" | "floating"): void {
 		const wasRecording = this.recordingHotkeyTarget !== null;
 		this.recordingHotkeyTarget = target;
 		if (!wasRecording) {
@@ -3226,14 +3716,19 @@ export class SelectionAssistantSettingTab extends PluginSettingTab {
 		}
 	}
 
-	private stopHotkeyRecording(msg: string, target?: "screenshot" | "screenshot_translate"): void {
+	private stopHotkeyRecording(msg: string, target?: "screenshot" | "screenshot_translate" | "floating"): void {
 		const active = this.recordingHotkeyTarget;
 		if (active !== null && (!target || active === target)) {
 			this.recordingHotkeyTarget = null;
 			this.plugin.setHotkeyCapturePaused(false);
 		}
 		if (!msg) return;
-		if (target === "screenshot_translate") {
+		if (target === "floating") {
+			if (this.floatingHotkeyStatusEl) {
+				this.floatingHotkeyStatusEl.removeClass("mod-warning");
+				this.floatingHotkeyStatusEl.setText(msg);
+			}
+		} else if (target === "screenshot_translate") {
 			this.setTranslateHotkeyStatus(msg, false);
 		} else {
 			this.setHotkeyStatus(msg, false);

@@ -615,6 +615,14 @@ final class SelectionToken {
     }
 }
 
+// MARK: - Pill Display Mode
+
+enum PillDisplayMode {
+    case standard
+    case contextless
+    case selectAllCompact
+}
+
 // MARK: - Helper Config
 
 struct HelperConfig {
@@ -661,6 +669,7 @@ struct HelperConfig {
     var primaryTargetLanguage: String = "zh-Hans"
     var secondaryTargetLanguage: String = "en"
     var altRightClickToolbarEnabled: Bool = true
+    var selectAllToolbarEnabled: Bool = true
     var theme: String = "dark"
     var skinId: String = "default"
     var activePalette: ThemePalette? = nil
@@ -764,6 +773,7 @@ struct HelperConfig {
         primaryTargetLanguage = HelperUtils.getString(dict, "primaryTargetLanguage", primaryTargetLanguage)
         secondaryTargetLanguage = HelperUtils.getString(dict, "secondaryTargetLanguage", secondaryTargetLanguage)
         altRightClickToolbarEnabled = HelperUtils.getBool(dict, "altRightClickToolbarEnabled", altRightClickToolbarEnabled)
+        selectAllToolbarEnabled = HelperUtils.getBool(dict, "selectAllToolbarEnabled", selectAllToolbarEnabled)
         theme = HelperUtils.getString(dict, "theme", theme)
         skinId = HelperUtils.getString(dict, "skinId", "default")
         let skinPaletteDict = dict["skinPalette"] as? [String: Any]

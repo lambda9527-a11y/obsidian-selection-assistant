@@ -1,6 +1,7 @@
 export type SettingsTabId =
 	| "general"
 	| "appearance"
+	| "floating"
 	| "translation"
 	| "prompts"
 	| "tts"
@@ -29,6 +30,11 @@ export const SETTINGS_TABS: ReadonlyArray<SettingsTabMeta> = [
 		id: "appearance",
 		label: "外观与布局",
 		description: "工具栏与结果卡缩放、字体加粗与颜色、按钮排序折叠、东/西方皮肤主题",
+	},
+	{
+		id: "floating",
+		label: "悬浮窗与侧栏",
+		description: "Alt+A 全局多开悬浮窗、右侧栏标签页、字号调光器及窗口尺寸/位置记忆",
 	},
 	{
 		id: "translation",

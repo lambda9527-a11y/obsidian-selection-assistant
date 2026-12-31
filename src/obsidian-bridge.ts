@@ -1,10 +1,59 @@
 import { App, MarkdownView } from "obsidian";
 
+export interface ObsidianSelectionAnchor {
+	clientX: number;
+	clientY: number;
+	clientW: number;
+	clientH: number;
+	screenX: number;
+	screenY: number;
+	screenW: number;
+	screenH: number;
+}
+
 export interface ObsidianSelectionProbe {
 	hasSelection: boolean;
 	isPassword: boolean;
 	isEditable: boolean;
+	anchor?: ObsidianSelectionAnchor;
 }
+
+export interface ObsidianEditorPosition {
+	line: number;
+	ch: number;
+}
+
+export type ObsidianSelectionTargetSnapshot =
+	| {
+			kind: "input";
+			win: Window;
+			element: HTMLInputElement | HTMLTextAreaElement;
+			start: number;
+			end: number;
+			rawSelectedText: string;
+			selectedText: string;
+	  }
+	| {
+			kind: "markdown";
+			win: Window;
+			view: MarkdownView;
+			filePath: string | null;
+			from: ObsidianEditorPosition | null;
+			to: ObsidianEditorPosition | null;
+			rawSelectedText: string;
+			selectedText: string;
+	  }
+	| {
+			kind: "contenteditable";
+			win: Window;
+			activeElement: Element | null;
+			startContainer: Node;
+			startOffset: number;
+			endContainer: Node;
+			endOffset: number;
+			rawSelectedText: string;
+			selectedText: string;
+	  };
 
 export interface ObsidianSelectionSnapshot {
 	ok: boolean;
@@ -12,6 +61,7 @@ export interface ObsidianSelectionSnapshot {
 	isPassword: boolean;
 	isEditable: boolean;
 	reason: string;
+	target?: ObsidianSelectionTargetSnapshot;
 }
 
 export interface ObsidianReplaceResult {
@@ -115,12 +165,111 @@ function findActiveEditableMarkdownView(app: App, doc: Document): MarkdownView |
 	return view;
 }
 
-function selectionIsContentEditable(sel: Selection | null): boolean {
+function selectionIsContentEditable(sel: Selection | null, activeEl?: Element | null): boolean {
 	if (!sel || sel.rangeCount === 0) return false;
-	const node = sel.anchorNode;
-	const el = node && node.nodeType === Node.ELEMENT_NODE ? (node as HTMLElement) : node?.parentElement ?? null;
-	if (!el) return false;
-	return Boolean(el.isContentEditable);
+	const anchorNode = sel.anchorNode;
+	const focusNode = sel.focusNode;
+	const anchorEl = anchorNode && anchorNode.nodeType === Node.ELEMENT_NODE ? (anchorNode as HTMLElement) : anchorNode?.parentElement ?? null;
+	const focusEl = focusNode && focusNode.nodeType === Node.ELEMENT_NODE ? (focusNode as HTMLElement) : focusNode?.parentElement ?? null;
+	const inExplicitNonEditable = (el: HTMLElement | null): boolean =>
+		Boolean(el && typeof el.closest === "function" && el.closest('[contenteditable="false"]'));
+	if (inExplicitNonEditable(anchorEl) || inExplicitNonEditable(focusEl)) return false;
+
+	if (
+		activeEl &&
+		(activeEl as HTMLElement).isContentEditable &&
+		anchorNode &&
+		typeof activeEl.contains === "function" &&
+		activeEl.contains(anchorNode) &&
+		(!focusNode || activeEl.contains(focusNode))
+	) {
+		return true;
+	}
+	if (!anchorEl) return false;
+	return Boolean(anchorEl.isContentEditable && (!focusEl || focusEl.isContentEditable));
+}
+
+const MAX_SELECT_ALL_ANCHOR_HEIGHT = 44;
+
+/**
+ * Computes a viewport-clamped anchor rectangle for the active Obsidian selection (or focused input),
+ * capped to a compact top band so multi-paragraph Ctrl+A / Cmd+A selections anchor near the top edge.
+ */
+export function computeObsidianSelectionAnchor(app: App): ObsidianSelectionAnchor | undefined {
+	const win = getTargetWindow();
+	const doc = win.document;
+	const vw = win.innerWidth || 0;
+	const vh = win.innerHeight || 0;
+	if (vw <= 0 || vh <= 0) return undefined;
+
+	let rawRect: { left: number; top: number; width: number; height: number } | null = null;
+	const activeEl = doc.activeElement;
+	if (isTextInputControl(activeEl)) {
+		const r = activeEl.getBoundingClientRect();
+		if (r.width > 0 && r.height > 0) {
+			rawRect = r;
+		}
+	} else {
+		const sel = win.getSelection();
+		if (sel && sel.rangeCount > 0 && !sel.isCollapsed) {
+			try {
+				const range = sel.getRangeAt(0);
+				const rect = range.getBoundingClientRect();
+				if (rect.width > 0 && rect.height > 0) {
+					rawRect = rect;
+				} else {
+					const rects = range.getClientRects();
+					for (let i = 0; i < rects.length; i += 1) {
+						const r = rects.item(i);
+						if (r && r.width > 0 && r.height > 0) {
+							rawRect = r;
+							break;
+						}
+					}
+				}
+			} catch {
+				// Fall through to editor / activeElement rect.
+			}
+		}
+		if (!rawRect) {
+			const cmEditor =
+				activeEl?.closest(".cm-editor") ??
+				findActiveEditableMarkdownView(app, doc)?.contentEl?.querySelector(".cm-editor") ??
+				null;
+			const fallbackEl = cmEditor ?? (activeEl && activeEl !== doc.body ? activeEl : null);
+			if (fallbackEl) {
+				const r = fallbackEl.getBoundingClientRect();
+				if (r.width > 0 && r.height > 0) {
+					rawRect = r;
+				}
+			}
+		}
+	}
+
+	if (!rawRect) return undefined;
+
+	const left = Math.max(0, Math.min(vw, rawRect.left));
+	const right = Math.max(0, Math.min(vw, rawRect.left + rawRect.width));
+	const top = Math.max(0, Math.min(vh, rawRect.top));
+	const bottom = Math.max(0, Math.min(vh, rawRect.top + rawRect.height));
+	const width = right - left;
+	const height = Math.min(bottom - top, MAX_SELECT_ALL_ANCHOR_HEIGHT);
+	if (width <= 0 || height <= 0) return undefined;
+
+	const dpr = getDevicePixelRatio(win);
+	const chromeTop = Math.max(0, (win.outerHeight || 0) - (win.innerHeight || 0));
+	const chromeLeft = Math.max(0, Math.round(((win.outerWidth || 0) - (win.innerWidth || 0)) / 2));
+
+	return {
+		clientX: Math.round(left * dpr),
+		clientY: Math.round(top * dpr),
+		clientW: Math.max(4, Math.round(width * dpr)),
+		clientH: Math.max(16, Math.round(height * dpr)),
+		screenX: Math.round((win.screenX || 0) + chromeLeft + left),
+		screenY: Math.round((win.screenY || 0) + chromeTop + top),
+		screenW: Math.max(4, Math.round(width)),
+		screenH: Math.max(16, Math.round(height)),
+	};
 }
 
 /**
@@ -128,7 +277,37 @@ function selectionIsContentEditable(sel: Selection | null): boolean {
  */
 export function probeObsidianSelection(app: App): ObsidianSelectionProbe {
 	const snap = readObsidianSelection(app);
-	return { hasSelection: snap.ok, isPassword: snap.isPassword, isEditable: snap.isEditable };
+	return {
+		hasSelection: snap.ok,
+		isPassword: snap.isPassword,
+		isEditable: snap.isEditable,
+		anchor: snap.ok ? computeObsidianSelectionAnchor(app) : undefined,
+	};
+}
+
+function readMarkdownCursorPos(
+	view: MarkdownView,
+	which: "from" | "to",
+): ObsidianEditorPosition | null {
+	const getCursor = (
+		view.editor as unknown as {
+			getCursor?: (pos: "from" | "to") => ObsidianEditorPosition | undefined;
+		}
+	).getCursor;
+	if (typeof getCursor !== "function") return null;
+	const pos = getCursor.call(view.editor, which);
+	if (pos && typeof pos.line === "number" && typeof pos.ch === "number") {
+		return { line: pos.line, ch: pos.ch };
+	}
+	return null;
+}
+
+function editorPositionsMatch(
+	a: ObsidianEditorPosition | null,
+	b: ObsidianEditorPosition | null,
+): boolean {
+	if (!a || !b) return true;
+	return a.line === b.line && a.ch === b.ch;
 }
 
 /**
@@ -145,45 +324,101 @@ export function readObsidianSelection(app: App): ObsidianSelectionSnapshot {
 	if (isTextInputControl(activeEl)) {
 		const start = activeEl.selectionStart ?? 0;
 		const end = activeEl.selectionEnd ?? 0;
-		const selected = end > start ? activeEl.value.slice(start, end).trim() : "";
+		const rawSelected = end > start ? activeEl.value.slice(start, end) : "";
+		const selected = rawSelected.trim();
+		const isEditable = !activeEl.readOnly && !activeEl.disabled;
 		if (!selected) {
-			return { ok: false, text: "", isPassword: false, isEditable: !activeEl.readOnly && !activeEl.disabled, reason: "no-selection" };
+			return { ok: false, text: "", isPassword: false, isEditable, reason: "no-selection" };
 		}
 		return {
 			ok: true,
 			text: selected,
 			isPassword: false,
-			isEditable: !activeEl.readOnly && !activeEl.disabled,
+			isEditable,
 			reason: "ok",
+			...(isEditable
+				? {
+						target: {
+							kind: "input",
+							win,
+							element: activeEl,
+							start,
+							end,
+							rawSelectedText: rawSelected,
+							selectedText: selected,
+						},
+					}
+				: {}),
 		};
 	}
 
 	const mdView = findActiveEditableMarkdownView(app, doc);
 	if (mdView && mdView.editor.somethingSelected()) {
-		const selected = mdView.editor.getSelection().trim();
+		const rawSelected = mdView.editor.getSelection();
+		const selected = rawSelected.trim();
 		if (selected) {
-			return { ok: true, text: selected, isPassword: false, isEditable: true, reason: "ok" };
+			return {
+				ok: true,
+				text: selected,
+				isPassword: false,
+				isEditable: true,
+				reason: "ok",
+				target: {
+					kind: "markdown",
+					win,
+					view: mdView,
+					filePath: mdView.file?.path ?? null,
+					from: readMarkdownCursorPos(mdView, "from"),
+					to: readMarkdownCursorPos(mdView, "to"),
+					rawSelectedText: rawSelected,
+					selectedText: selected,
+				},
+			};
 		}
 	}
 
 	const sel = win.getSelection();
-	const selected = sel && !sel.isCollapsed ? sel.toString().trim() : "";
+	const rawSelected = sel && !sel.isCollapsed ? sel.toString() : "";
+	const selected = rawSelected.trim();
 	if (!selected) {
 		return { ok: false, text: "", isPassword: false, isEditable: false, reason: "no-selection" };
+	}
+	const isEditable = selectionIsContentEditable(sel, activeEl);
+	let target: ObsidianSelectionTargetSnapshot | undefined;
+	if (isEditable && sel && sel.rangeCount > 0) {
+		const range = sel.getRangeAt(0);
+		target = {
+			kind: "contenteditable",
+			win,
+			activeElement: activeEl ?? null,
+			startContainer: range.startContainer,
+			startOffset: range.startOffset,
+			endContainer: range.endContainer,
+			endOffset: range.endOffset,
+			rawSelectedText: rawSelected,
+			selectedText: selected,
+		};
 	}
 	return {
 		ok: true,
 		text: selected,
 		isPassword: false,
-		isEditable: selectionIsContentEditable(sel),
+		isEditable,
 		reason: "ok",
+		...(target ? { target } : {}),
 	};
 }
 
 /**
  * Replaces the active editable selection inside Obsidian (main or popout window) while preserving native undo history.
+ * When `expectedTarget` is supplied, fails closed (`window-changed` / `selection-changed`) if the active window,
+ * editor view/note, input element, range offsets, or selected source text changed after the action started.
  */
-export function replaceObsidianSelection(app: App, replacement: string): ObsidianReplaceResult {
+export function replaceObsidianSelection(
+	app: App,
+	replacement: string,
+	expectedTarget?: ObsidianSelectionTargetSnapshot,
+): ObsidianReplaceResult {
 	if (!replacement) return { ok: false, reason: "empty-replacement" };
 
 	const win = getTargetWindow();
@@ -191,6 +426,89 @@ export function replaceObsidianSelection(app: App, replacement: string): Obsidia
 	const activeEl = doc.activeElement;
 	if (isPasswordInput(activeEl)) {
 		return { ok: false, reason: "rejected:password" };
+	}
+
+	if (expectedTarget) {
+		if (win !== expectedTarget.win) {
+			return { ok: false, reason: "window-changed" };
+		}
+
+		if (expectedTarget.kind === "input") {
+			const el = expectedTarget.element;
+			if (activeEl !== el) return { ok: false, reason: "selection-changed" };
+			if (el.readOnly || el.disabled) return { ok: false, reason: "readonly-input" };
+			const start = el.selectionStart ?? 0;
+			const end = el.selectionEnd ?? 0;
+			if (end <= start) return { ok: false, reason: "selection-lost" };
+			if (
+				start !== expectedTarget.start ||
+				end !== expectedTarget.end ||
+				el.value.slice(start, end) !== expectedTarget.rawSelectedText
+			) {
+				return { ok: false, reason: "selection-changed" };
+			}
+			el.focus();
+			if (!tryExecInsertText(doc, replacement)) {
+				el.setRangeText(replacement, start, end, "end");
+				el.dispatchEvent(new Event("input", { bubbles: true }));
+			}
+			return { ok: true, reason: "replaced" };
+		}
+
+		if (expectedTarget.kind === "markdown") {
+			const mdView = findActiveEditableMarkdownView(app, doc);
+			if (
+				!mdView ||
+				mdView !== expectedTarget.view ||
+				(mdView.file?.path ?? null) !== expectedTarget.filePath
+			) {
+				return { ok: false, reason: "selection-changed" };
+			}
+			if (!mdView.editor.somethingSelected()) {
+				return { ok: false, reason: "selection-lost" };
+			}
+			const curRaw = mdView.editor.getSelection();
+			const curFrom = readMarkdownCursorPos(mdView, "from");
+			const curTo = readMarkdownCursorPos(mdView, "to");
+			if (
+				curRaw !== expectedTarget.rawSelectedText ||
+				curRaw.trim() !== expectedTarget.selectedText ||
+				!editorPositionsMatch(expectedTarget.from, curFrom) ||
+				!editorPositionsMatch(expectedTarget.to, curTo)
+			) {
+				return { ok: false, reason: "selection-changed" };
+			}
+			mdView.editor.replaceSelection(replacement);
+			return { ok: true, reason: "replaced" };
+		}
+
+		const sel = win.getSelection();
+		if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+			return { ok: false, reason: "selection-lost" };
+		}
+		if (!selectionIsContentEditable(sel, activeEl)) {
+			return { ok: false, reason: "not-editable" };
+		}
+		const range = sel.getRangeAt(0);
+		if (
+			range.startContainer !== expectedTarget.startContainer ||
+			range.startOffset !== expectedTarget.startOffset ||
+			range.endContainer !== expectedTarget.endContainer ||
+			range.endOffset !== expectedTarget.endOffset ||
+			sel.toString() !== expectedTarget.rawSelectedText
+		) {
+			return { ok: false, reason: "selection-changed" };
+		}
+		if (!tryExecInsertText(doc, replacement)) {
+			range.deleteContents();
+			const node = doc.createTextNode(replacement);
+			range.insertNode(node);
+			range.setStartAfter(node);
+			range.collapse(true);
+			sel.removeAllRanges();
+			sel.addRange(range);
+		}
+		return { ok: true, reason: "replaced" };
 	}
 
 	if (isTextInputControl(activeEl)) {
@@ -213,7 +531,7 @@ export function replaceObsidianSelection(app: App, replacement: string): Obsidia
 	}
 
 	const sel = win.getSelection();
-	if (sel && !sel.isCollapsed && selectionIsContentEditable(sel)) {
+	if (sel && !sel.isCollapsed && selectionIsContentEditable(sel, activeEl)) {
 		if (!tryExecInsertText(doc, replacement) && sel.rangeCount > 0) {
 			const range = sel.getRangeAt(0);
 			range.deleteContents();

@@ -43,13 +43,22 @@ private struct PendingObsidianProbe {
     let pid: pid_t
     let trigger: String
     let upCgPt: CGPoint
+    let selectAllSeq: Int
     let createdAt: Date
 }
 
 private struct PendingGesture {
     let downCgPt: CGPoint
     let upCgPt: CGPoint
-    let trigger: String // "drag" | "dblclick"
+    let trigger: String // "drag" | "dblclick" | "select_all"
+    let downPid: pid_t
+
+    init(downCgPt: CGPoint, upCgPt: CGPoint, trigger: String, downPid: pid_t = 0) {
+        self.downCgPt = downCgPt
+        self.upCgPt = upCgPt
+        self.trigger = trigger
+        self.downPid = downPid
+    }
 }
 
 private final class PendingDeltaBatch {
@@ -109,6 +118,7 @@ final class HelperController {
     private var clickCount = 0
     private var gestureTimer: Timer?
     private var queuedGesture: PendingGesture?
+    private var selectAllSeq: Int = 0
 
     // Timers & signals
     private var focusTimer: Timer?
@@ -300,10 +310,38 @@ final class HelperController {
         }
 
         globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
-            guard event.keyCode == 53 else { return } // Esc
-            DispatchQueue.main.async {
-                guard let self = self, !self.shuttingDown, !self.captureActive else { return }
-                self.dismissAll(reason: "esc-key")
+            if event.keyCode == 53 { // Esc
+                DispatchQueue.main.async {
+                    guard let self = self, !self.shuttingDown, !self.captureActive else { return }
+                    self.dismissAll(reason: "esc-key")
+                }
+                return
+            }
+
+            let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
+            let charIgnoringMods = event.charactersIgnoringModifiers?.lowercased() ?? ""
+            let isCmdA = (flags == [.command]) && (charIgnoringMods == "a" || (charIgnoringMods.isEmpty && event.keyCode == UInt16(kVK_ANSI_A)))
+            if isCmdA {
+                guard !event.isARepeat else { return }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, !self.shuttingDown, !self.captureActive, !self.previewMode else { return }
+                    guard self.config.enabled, self.config.selectAllToolbarEnabled, !self.fgBlacklistedOrLocked else { return }
+                    self.scheduleSelectAllProbe(delaySec: 0.065)
+                }
+                return
+            }
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, !self.shuttingDown else { return }
+                self.selectAllSeq += 1
+                if self.queuedGesture?.trigger == "select_all" {
+                    self.gestureTimer?.invalidate()
+                    self.gestureTimer = nil
+                    self.queuedGesture = nil
+                }
+                if !self.previewMode && self.pill.isVisible && !self.card.isVisible && self.pill.displayMode == .selectAllCompact {
+                    self.dismissPillAndTokenIfNoCard()
+                }
             }
         }
     }
@@ -478,6 +516,7 @@ final class HelperController {
         switch event.type {
         case .rightMouseDown, .otherMouseDown:
             if !isOwnOverlayPoint(appKitPt) {
+                selectAllSeq += 1
                 gestureTimer?.invalidate()
                 dismissAll(reason: "outside-click")
             }
@@ -502,6 +541,7 @@ final class HelperController {
                 lButtonDown = false
                 return
             }
+            selectAllSeq += 1
             gestureTimer?.invalidate()
             if !previewMode && (pill.isVisible || card.isVisible) {
                 dismissAll(reason: "outside-click")
@@ -559,13 +599,28 @@ final class HelperController {
         }
     }
 
+    private func scheduleSelectAllProbe(delaySec: TimeInterval) {
+        let curPt = ScreenCoords.appKitToCg(point: NSEvent.mouseLocation)
+        let curPid = MacSystemGuards.frontmostApp(obsidianPid: obsidianPid)?.pid ?? 0
+        selectAllSeq += 1
+        queuedGesture = PendingGesture(downCgPt: curPt, upCgPt: curPt, trigger: "select_all", downPid: curPid)
+        gestureTimer?.invalidate()
+        gestureTimer = Timer.scheduledTimer(withTimeInterval: delaySec, repeats: false) { [weak self] _ in
+            self?.onGestureTimerTick()
+        }
+    }
+
     private func onGestureTimerTick() {
         gestureTimer?.invalidate()
         gestureTimer = nil
         guard let g = queuedGesture else { return }
         queuedGesture = nil
         guard config.enabled, !previewMode, !shuttingDown else { return }
+        if g.trigger == "select_all" && !config.selectAllToolbarEnabled { return }
         guard let app = MacSystemGuards.frontmostApp(obsidianPid: obsidianPid) else { return }
+        if g.trigger == "select_all" && g.downPid != 0 && app.pid != g.downPid {
+            return
+        }
 
         if app.isObsidian {
             let now = ProcessInfo.processInfo.systemUptime
@@ -578,17 +633,30 @@ final class HelperController {
         }
 
         let cfg = config
+        let expectedSelectAllSeq = selectAllSeq
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
-            let outcome = self.engine.probeExternalApp(
-                config: cfg,
-                app: app,
-                trigger: g.trigger,
-                downCgPt: g.downCgPt,
-                upCgPt: g.upCgPt
-            )
+            let outcome: ProbeOutcome
+            if g.trigger == "select_all" {
+                outcome = self.engine.probeSelectAllExternalApp(
+                    config: cfg,
+                    app: app,
+                    fallbackCursorPt: g.upCgPt
+                )
+            } else {
+                outcome = self.engine.probeExternalApp(
+                    config: cfg,
+                    app: app,
+                    trigger: g.trigger,
+                    downCgPt: g.downCgPt,
+                    upCgPt: g.upCgPt
+                )
+            }
             DispatchQueue.main.async {
                 guard !self.shuttingDown, self.config.enabled else { return }
+                if g.trigger == "select_all" && (!self.config.selectAllToolbarEnabled || expectedSelectAllSeq != self.selectAllSeq) {
+                    return
+                }
                 if !outcome.offered {
                     self.emitter.emitDiagnostic(
                         event: "rejected",
@@ -649,7 +717,7 @@ final class HelperController {
         }
         lastObsidianProbeTime = ProcessInfo.processInfo.systemUptime
         let probeId = UUID().uuidString.replacingOccurrences(of: "-", with: "")
-        let pending = PendingObsidianProbe(probeId: probeId, pid: app.pid, trigger: trigger, upCgPt: upCgPt, createdAt: Date())
+        let pending = PendingObsidianProbe(probeId: probeId, pid: app.pid, trigger: trigger, upCgPt: upCgPt, selectAllSeq: selectAllSeq, createdAt: Date())
         probeLock.lock()
         pendingObsidianProbes[probeId] = pending
         probeLock.unlock()
@@ -671,6 +739,9 @@ final class HelperController {
         probeLock.unlock()
         guard let pending = pending else { return }
         guard Date().timeIntervalSince(pending.createdAt) <= 2.0 else { return }
+        if pending.trigger == "select_all" && (!config.selectAllToolbarEnabled || pending.selectAllSeq != selectAllSeq) {
+            return
+        }
 
         if HelperUtils.getBool(cmd, "isPassword", false) {
             emitter.emitDiagnostic(event: "rejected", reason: "rejected:password", processName: "obsidian", trigger: pending.trigger, strategy: "obsidian", editability: "readonly")
@@ -686,6 +757,10 @@ final class HelperController {
         }
 
         let isEditable = HelperUtils.getBool(cmd, "isEditable", false)
+        if pending.trigger == "select_all" && !isEditable {
+            emitter.emitDiagnostic(event: "rejected", reason: "rejected:not-editable", processName: "obsidian", trigger: pending.trigger, strategy: "obsidian", editability: "readonly")
+            return
+        }
         var outcome = ProbeOutcome()
         outcome.offered = true
         outcome.reason = "offered"
@@ -694,6 +769,20 @@ final class HelperController {
         outcome.strategy = "obsidian"
         outcome.editability = isEditable ? "editable" : "readonly"
         outcome.anchorCgRect = CGRect(x: pending.upCgPt.x, y: pending.upCgPt.y, width: 4, height: 20)
+        if pending.trigger == "select_all", let anchorDict = cmd["anchor"] as? [String: Any] {
+            func finiteDouble(_ dict: [String: Any], _ key: String) -> Double? {
+                guard let num = dict[key] as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() else { return nil }
+                let val = num.doubleValue
+                return val.isFinite ? val : nil
+            }
+            if let sx = finiteDouble(anchorDict, "screenX"),
+               let sy = finiteDouble(anchorDict, "screenY"),
+               let sw = finiteDouble(anchorDict, "screenW"),
+               let sh = finiteDouble(anchorDict, "screenH"),
+               sw > 0, sh > 0 {
+                outcome.anchorCgRect = CGRect(x: sx, y: sy, width: sw, height: min(sh, 40))
+            }
+        }
         presentOffer(outcome: outcome, trigger: pending.trigger, isObsidian: true, downCgPt: pending.upCgPt, upCgPt: pending.upCgPt)
     }
 
@@ -703,7 +792,7 @@ final class HelperController {
         disposeScreenshotSession()
         let tok = engine.issueToken(probe: outcome, trigger: trigger, isObsidian: isObsidian, downCgPt: downCgPt, upCgPt: upCgPt)
         overlaySourcePid = tok.pid
-        pill.showForOffer(tokenId: tok.tokenId, anchorCgRect: tok.anchorCgRect)
+        pill.showForOffer(tokenId: tok.tokenId, anchorCgRect: tok.anchorCgRect, selectAllCompact: (trigger == "select_all"))
         emitOffer(tok)
         emitter.emitDiagnostic(event: "offer", reason: "offered", processName: tok.processName, trigger: tok.trigger, strategy: tok.strategy, editability: tok.editability)
     }
@@ -840,6 +929,18 @@ final class HelperController {
             return
         }
         if tok.isObsidian {
+            if MacSystemGuards.isWorkstationLocked() {
+                engine.endReplace(tokenId, succeeded: false)
+                card.showReplaceError("workstation-locked")
+                return
+            }
+            let curFront = MacSystemGuards.frontmostApp(obsidianPid: obsidianPid)
+            guard curFront?.pid == tok.pid || curFront?.isObsidian == true else {
+                engine.endReplace(tokenId, succeeded: false)
+                card.showReplaceError("source-window-changed")
+                emitter.emitDiagnostic(event: "replace", reason: "source-window-changed", processName: "obsidian", trigger: tok.trigger, strategy: tok.strategy, editability: tok.editability)
+                return
+            }
             emitter.emit([
                 "type": "replace_obsidian",
                 "token": tokenId,
@@ -949,7 +1050,7 @@ final class HelperController {
             case .cancelled:
                 self.cancelFocusGraceUntil = ProcessInfo.processInfo.systemUptime + 0.5
                 self.pill.restoreSnapshot(pillSnap)
-                if let snap = pillSnap, snap.contextless {
+                if let snap = pillSnap, snap.displayMode == .contextless {
                     self.overlaySourcePid = MacSystemGuards.frontmostApp(obsidianPid: self.obsidianPid)?.pid ?? 0
                 }
                 self.emitScreenshotResult(ok: false, cancelled: true, mode: "standard", savedPath: "", copiedToClipboard: false, width: 0, height: 0, reason: "cancelled")
@@ -1532,6 +1633,7 @@ final class HelperController {
     }
 
     private func dismissAll(reason: String) {
+        selectAllSeq += 1
         previewMode = false
         copyInFlightToken = ""
         draggedCardToken = ""

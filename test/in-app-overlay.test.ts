@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
 import { describe, it } from "node:test";
 import {
 	BUILTIN_TOOLBAR_META,
 	IN_APP_EXCLUDED_BUTTONS,
+	MAX_SELECT_ALL_VISIBLE_BUTTONS,
+	SELECT_ALL_PRIMARY_BUTTONS,
 	clampDraggedPosition,
 	clampHoverPillPosition,
 	clampOverlayPosition,
@@ -10,7 +13,10 @@ import {
 	getBuiltInToolbarButtons,
 	getCardModeTitle,
 	getCardResultNoun,
+	getSelectAllBuiltInToolbarButtons,
 	isInAppToolbarButton,
+	isPureModifierKey,
+	isSelectAllKeyEvent,
 	mapTtsRateToSpeechRate,
 	mapTtsVolumeToSpeechVolume,
 	parseInlineMarkdown,
@@ -748,5 +754,493 @@ describe("clipboard image reader and encoding ladder", () => {
 		const res = await readAndEncodeClipboardImage(win);
 		assert.equal(res.ok, false);
 		assert.deepEqual(revokedUrls, ["blob:mock-1"]);
+	});
+});
+
+registerHooks({
+	resolve(specifier, context, nextResolve) {
+		if (specifier === "obsidian") {
+			return { shortCircuit: true, url: "obsidian:overlay-test-stub" };
+		}
+		return nextResolve(specifier, context);
+	},
+	load(url, context, nextLoad) {
+		if (url === "obsidian:overlay-test-stub") {
+			return {
+				shortCircuit: true,
+				format: "module",
+				source: "export class App {}\nexport class MarkdownView {}\n",
+			};
+		}
+		return nextLoad(url, context);
+	},
+});
+
+const { InAppOverlayManager } = await import("../src/in-app-overlay.ts");
+
+describe("select_all toolbar helpers and shortcut matching", () => {
+	it("always pins translate and optimize_prompt first regardless of custom toolbarOrder", () => {
+		assert.deepEqual(SELECT_ALL_PRIMARY_BUTTONS, ["translate", "optimize_prompt"]);
+		assert.equal(MAX_SELECT_ALL_VISIBLE_BUTTONS, 2);
+
+		const customOrder: ToolbarButtonId[] = [
+			"copy",
+			"screenshot",
+			"summary",
+			"speak",
+			"explain",
+			"screenshot_translate",
+			"optimize_prompt",
+			"translate",
+		];
+		const ordered = getSelectAllBuiltInToolbarButtons(customOrder);
+		assert.deepEqual(ordered, ["translate", "optimize_prompt", "copy", "summary", "speak", "explain"]);
+
+		const split = splitCollapsibleButtons(ordered, MAX_SELECT_ALL_VISIBLE_BUTTONS);
+		assert.deepEqual(split.primary, ["translate", "optimize_prompt"]);
+		assert.deepEqual(split.overflow, ["copy", "summary", "speak", "explain"]);
+		assert.equal(split.overflow.length, 4);
+	});
+
+	it("matches clean Ctrl+A on Win/Linux and Cmd+A on macOS while rejecting invalid variants", () => {
+		const base = { key: "a", code: "KeyA", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, repeat: false, isComposing: false };
+		assert.equal(isSelectAllKeyEvent({ ...base, ctrlKey: true }, false), true);
+		assert.equal(isSelectAllKeyEvent({ ...base, ctrlKey: true, key: "A" }, false), true);
+		assert.equal(isSelectAllKeyEvent({ ...base, ctrlKey: true, code: "" }, false), true);
+		assert.equal(isSelectAllKeyEvent({ ...base, metaKey: true }, true), true);
+
+		// Rejections
+		assert.equal(isSelectAllKeyEvent({ ...base, ctrlKey: true }, true), false);
+		assert.equal(isSelectAllKeyEvent({ ...base, metaKey: true }, false), false);
+		assert.equal(isSelectAllKeyEvent({ ...base, ctrlKey: true, metaKey: true }, false), false);
+		assert.equal(isSelectAllKeyEvent({ ...base, shiftKey: true }, false), false);
+		assert.equal(isSelectAllKeyEvent({ ...base, ctrlKey: true, shiftKey: true }, false), false);
+		assert.equal(isSelectAllKeyEvent({ ...base, ctrlKey: true, altKey: true }, false), false);
+		assert.equal(isSelectAllKeyEvent({ ...base, ctrlKey: true, repeat: true }, false), false);
+		assert.equal(isSelectAllKeyEvent({ ...base, ctrlKey: true, isComposing: true }, false), false);
+		assert.equal(isSelectAllKeyEvent({ ...base, ctrlKey: true, key: "b", code: "KeyB" }, false), false);
+	});
+
+	it("identifies standalone modifier and lock keys", () => {
+		for (const key of ["Control", "Shift", "Alt", "Meta", "CapsLock", "NumLock", "ScrollLock", "Fn"]) {
+			assert.equal(isPureModifierKey(key), true, `expected modifier: ${key}`);
+		}
+		for (const key of ["a", "A", "Backspace", "Enter", "Escape", "Delete", " "]) {
+			assert.equal(isPureModifierKey(key), false, `expected non-modifier: ${key}`);
+		}
+	});
+});
+
+describe("InAppOverlayManager select_all DOM behavior", () => {
+	type Listener = (ev: unknown) => void;
+
+	class FakeElement {
+		readonly nodeType = 1;
+		readonly tagName: string;
+		type = "";
+		value = "";
+		selectionStart = 0;
+		selectionEnd = 0;
+		readOnly = false;
+		disabled = false;
+		isContentEditable = false;
+		isConnected = true;
+		parentElement: FakeElement | null = null;
+		children: FakeElement[] = [];
+		textContent = "";
+		readonly classes = new Set<string>();
+		readonly attrs = new Map<string, string>();
+		readonly cssProps = new Map<string, string>();
+		private readonly listeners = new Map<string, Listener[]>();
+		rect = { left: 100, top: 200, right: 400, bottom: 320, width: 300, height: 120 };
+
+		constructor(tagName: string) {
+			this.tagName = tagName.toUpperCase();
+		}
+
+		private applyCreateOpts(opts?: { cls?: string; text?: string; attr?: Record<string, string> }): void {
+			if (!opts) return;
+			if (opts.cls) {
+				for (const c of opts.cls.split(/\s+/)) {
+					if (c) this.classes.add(c);
+				}
+			}
+			if (opts.text !== undefined) this.textContent = opts.text;
+			if (opts.attr) {
+				for (const [k, v] of Object.entries(opts.attr)) {
+					this.attrs.set(k, v);
+				}
+			}
+		}
+
+		createEl(tag: string, opts?: { cls?: string; text?: string; attr?: Record<string, string> }): FakeElement {
+			const el = new FakeElement(tag);
+			el.parentElement = this;
+			el.applyCreateOpts(opts);
+			this.children.push(el);
+			return el;
+		}
+
+		createDiv(opts?: { cls?: string; text?: string; attr?: Record<string, string> }): FakeElement {
+			return this.createEl("div", opts);
+		}
+
+		createSpan(opts?: { cls?: string; text?: string; attr?: Record<string, string> }): FakeElement {
+			return this.createEl("span", opts);
+		}
+
+		empty(): void {
+			for (const ch of this.children) {
+				ch.isConnected = false;
+				ch.parentElement = null;
+			}
+			this.children = [];
+			this.textContent = "";
+		}
+
+		remove(): void {
+			this.isConnected = false;
+			if (this.parentElement) {
+				this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+				this.parentElement = null;
+			}
+		}
+
+		addClass(...names: string[]): void {
+			for (const n of names) this.classes.add(n);
+		}
+
+		removeClass(...names: string[]): void {
+			for (const n of names) this.classes.delete(n);
+		}
+
+		toggleClass(name: string, force?: boolean): void {
+			const shouldAdd = force === undefined ? !this.classes.has(name) : force;
+			if (shouldAdd) this.classes.add(name);
+			else this.classes.delete(name);
+		}
+
+		hasClass(name: string): boolean {
+			return this.classes.has(name);
+		}
+
+		setAttr(k: string, v: string): void {
+			this.attrs.set(k, v);
+		}
+
+		removeAttribute(k: string): void {
+			this.attrs.delete(k);
+		}
+
+		setText(t: string): void {
+			this.textContent = t;
+		}
+
+		setCssProps(props: Record<string, string>): void {
+			for (const [k, v] of Object.entries(props)) {
+				this.cssProps.set(k, v);
+			}
+		}
+
+		contains(node: unknown): boolean {
+			if (node === this) return true;
+			return this.children.some((c) => c.contains(node));
+		}
+
+		closest(_selector: string): FakeElement | null {
+			return null;
+		}
+
+		getBoundingClientRect() {
+			return { ...this.rect };
+		}
+
+		addEventListener(type: string, fn: Listener): void {
+			const list = this.listeners.get(type) ?? [];
+			list.push(fn);
+			this.listeners.set(type, list);
+		}
+
+		removeEventListener(type: string, fn: Listener): void {
+			const list = this.listeners.get(type);
+			if (!list) return;
+			this.listeners.set(type, list.filter((item) => item !== fn));
+		}
+
+		dispatch(type: string, ev: Record<string, unknown> = {}): void {
+			for (const fn of [...(this.listeners.get(type) ?? [])]) {
+				fn({ target: this, ...ev });
+			}
+		}
+
+		findByClass(cls: string): FakeElement[] {
+			const out: FakeElement[] = [];
+			if (this.classes.has(cls)) out.push(this);
+			for (const c of this.children) out.push(...c.findByClass(cls));
+			return out;
+		}
+
+		findByAttr(key: string, val: string): FakeElement[] {
+			const out: FakeElement[] = [];
+			if (this.attrs.get(key) === val) out.push(this);
+			for (const c of this.children) out.push(...c.findByAttr(key, val));
+			return out;
+		}
+	}
+
+	function createHarness(initialSettings = DEFAULT_SETTINGS) {
+		const body = new FakeElement("body");
+		const docListeners = new Map<string, Listener[]>();
+		const winListeners = new Map<string, Listener[]>();
+		let nextTimerId = 1;
+		const timers = new Map<number, { fn: () => void; ms: number }>();
+		let selection: unknown = null;
+
+		const doc = {
+			body,
+			activeElement: body as FakeElement | null,
+			addEventListener: (type: string, fn: Listener) => {
+				const list = docListeners.get(type) ?? [];
+				list.push(fn);
+				docListeners.set(type, list);
+			},
+			removeEventListener: (type: string, fn: Listener) => {
+				const list = docListeners.get(type) ?? [];
+				docListeners.set(type, list.filter((item) => item !== fn));
+			},
+		};
+
+		const win = {
+			document: doc,
+			innerWidth: 1200,
+			innerHeight: 800,
+			addEventListener: (type: string, fn: Listener) => {
+				const list = winListeners.get(type) ?? [];
+				list.push(fn);
+				winListeners.set(type, list);
+			},
+			removeEventListener: (type: string, fn: Listener) => {
+				const list = winListeners.get(type) ?? [];
+				winListeners.set(type, list.filter((item) => item !== fn));
+			},
+			setTimeout: (fn: () => void, ms: number) => {
+				const id = nextTimerId++;
+				timers.set(id, { fn, ms });
+				return id;
+			},
+			clearTimeout: (id: number) => {
+				timers.delete(id);
+			},
+			getSelection: () => selection,
+		};
+
+		const fireDoc = (type: string, ev: Record<string, unknown>) => {
+			for (const fn of [...(docListeners.get(type) ?? [])]) {
+				fn({ preventDefault: () => {}, ...ev });
+			}
+		};
+
+		const flushTimers = () => {
+			const pending = [...timers.entries()];
+			timers.clear();
+			for (const [, t] of pending) t.fn();
+		};
+
+		const settings = { ...initialSettings, toolbarOrder: [...initialSettings.toolbarOrder] };
+		const manager = new InAppOverlayManager({
+			app: { workspace: { getActiveViewOfType: () => null } } as never,
+			getSettings: () => settings,
+			isDarkTheme: () => true,
+			isYieldedToCompanion: () => false,
+			onStartAiAction: () => {},
+			onRetry: () => {},
+			onRetranslate: () => {},
+			onOpenSettings: () => {},
+			onCancelAiAction: () => {},
+			onReplaceText: () => ({ ok: true, reason: "ok" }),
+			onDiagnostic: () => {},
+		});
+
+		const g = globalThis as { activeWindow?: unknown; Node?: unknown };
+		const prevWin = g.activeWindow;
+		const prevNode = g.Node;
+		g.activeWindow = win;
+		if (!g.Node) g.Node = { ELEMENT_NODE: 1 };
+
+		const detach = manager.attachWindow(win as unknown as Window);
+		const dispose = () => {
+			detach();
+			manager.destroy();
+			if (prevWin === undefined) delete g.activeWindow;
+			else g.activeWindow = prevWin;
+			if (prevNode === undefined) delete g.Node;
+			else g.Node = prevNode;
+		};
+
+		return {
+			body,
+			doc,
+			win,
+			settings,
+			timers,
+			setSelection: (s: unknown) => {
+				selection = s;
+			},
+			fireDoc,
+			flushTimers,
+			dispose,
+		};
+	}
+
+	function createKeyEvent(overrides: Record<string, unknown>) {
+		let prevented = false;
+		return {
+			key: "",
+			code: "",
+			ctrlKey: false,
+			metaKey: false,
+			altKey: false,
+			shiftKey: false,
+			repeat: false,
+			isComposing: false,
+			preventDefault: () => {
+				prevented = true;
+			},
+			wasPrevented: () => prevented,
+			...overrides,
+		};
+	}
+
+	it("opens compact 2-button pill on Ctrl+A in editable non-empty textarea, suppresses hover, expands on », and dismisses on typing", () => {
+		const h = createHarness();
+		try {
+			const textarea = new FakeElement("textarea");
+			textarea.value = "Prompt draft text";
+			textarea.selectionStart = 0;
+			textarea.selectionEnd = textarea.value.length;
+			h.doc.activeElement = textarea;
+
+			const keyEv = createKeyEvent({ key: "a", code: "KeyA", ctrlKey: true, target: textarea });
+			h.fireDoc("keydown", keyEv);
+			assert.equal(keyEv.wasPrevented(), false);
+			h.flushTimers();
+
+			const pill = h.body.findByClass("sa-inapp-pill")[0];
+			assert.ok(pill);
+			assert.equal(pill.hasClass("is-visible"), true);
+
+			const primaryGroup = pill.findByClass("sa-inapp-btn-group")[0];
+			const overflowGroup = pill.findByClass("sa-inapp-overflow")[0];
+			const moreBtn = pill.findByClass("sa-inapp-more-btn")[0];
+			assert.deepEqual(
+				primaryGroup.children.map((b) => b.attrs.get("data-action")),
+				["translate", "optimize_prompt"],
+			);
+			assert.deepEqual(
+				overflowGroup.children.map((b) => b.attrs.get("data-action")),
+				["copy", "explain", "speak", "summary"],
+			);
+			assert.equal(overflowGroup.hasClass("is-collapsed"), true);
+			assert.equal(moreBtn.hasClass("is-hidden"), false);
+
+			// Hover sub-action indicators and hover pill are suppressed while collapsed in select_all mode.
+			for (const btn of primaryGroup.children) {
+				assert.equal(btn.hasClass("has-hover-sub"), false);
+				btn.dispatch("mouseenter");
+			}
+			h.flushTimers();
+			const hoverPill = h.body.findByClass("sa-inapp-hover-pill")[0];
+			assert.equal(hoverPill.hasClass("is-visible"), false);
+
+			// Pure modifier key does NOT dismiss the select_all pill.
+			h.fireDoc("keydown", createKeyEvent({ key: "Control", code: "ControlLeft", ctrlKey: true, target: textarea }));
+			assert.equal(pill.hasClass("is-visible"), true);
+
+			// Clicking » expands all remaining 4 buttons.
+			moreBtn.dispatch("click");
+			assert.equal(overflowGroup.hasClass("is-collapsed"), false);
+			assert.equal(overflowGroup.children.length, 4);
+
+			// Subsequent typing (Backspace or letter) dismisses the select_all pill.
+			h.fireDoc("keydown", createKeyEvent({ key: "Backspace", code: "Backspace", target: textarea }));
+			assert.equal(pill.hasClass("is-visible"), false);
+
+			// Re-open and dismiss with a letter key as well.
+			h.fireDoc("keydown", createKeyEvent({ key: "a", code: "KeyA", ctrlKey: true, target: textarea }));
+			h.flushTimers();
+			assert.equal(pill.hasClass("is-visible"), true);
+			h.fireDoc("keydown", createKeyEvent({ key: "x", code: "KeyX", target: textarea }));
+			assert.equal(pill.hasClass("is-visible"), false);
+		} finally {
+			h.dispose();
+		}
+	});
+
+	it("does NOT open pill on Ctrl+A in empty textarea or non-editable div", () => {
+		const h = createHarness();
+		try {
+			const emptyTextarea = new FakeElement("textarea");
+			emptyTextarea.value = "";
+			h.doc.activeElement = emptyTextarea;
+			h.fireDoc("keydown", createKeyEvent({ key: "a", code: "KeyA", ctrlKey: true, target: emptyTextarea }));
+			h.flushTimers();
+			assert.equal(h.body.findByClass("sa-inapp-pill").length, 0);
+
+			const div = new FakeElement("div");
+			div.isContentEditable = false;
+			h.doc.activeElement = div;
+			h.setSelection({
+				rangeCount: 1,
+				isCollapsed: false,
+				anchorNode: div,
+				toString: () => "readonly prose",
+				getRangeAt: () => ({
+					getBoundingClientRect: () => ({ left: 20, top: 20, width: 100, height: 20 }),
+					getClientRects: () => ({ length: 0, item: () => null }),
+				}),
+			});
+			h.fireDoc("keydown", createKeyEvent({ key: "a", code: "KeyA", ctrlKey: true, target: div }));
+			h.flushTimers();
+			assert.equal(h.body.findByClass("sa-inapp-pill").length, 0);
+		} finally {
+			h.dispose();
+		}
+	});
+
+	it("keeps standard 4-button layout on mouse drag and double-click in the same textarea", () => {
+		const h = createHarness();
+		try {
+			const textarea = new FakeElement("textarea");
+			textarea.value = "Standard selection words";
+			textarea.selectionStart = 0;
+			textarea.selectionEnd = 8;
+			h.doc.activeElement = textarea;
+
+			// Mouse drag
+			h.fireDoc("mousedown", { button: 0, clientX: 110, clientY: 220, target: textarea });
+			h.fireDoc("mouseup", { button: 0, clientX: 180, clientY: 220, detail: 1, shiftKey: false, target: textarea });
+			h.flushTimers();
+
+			const pill = h.body.findByClass("sa-inapp-pill")[0];
+			assert.ok(pill);
+			assert.equal(pill.hasClass("is-visible"), true);
+			assert.deepEqual(
+				pill.findByClass("sa-inapp-btn-group")[0].children.map((b) => b.attrs.get("data-action")),
+				["translate", "copy", "explain", "speak"],
+			);
+			assert.equal(pill.findByClass("sa-inapp-overflow")[0].children.length, 2);
+			assert.equal(pill.findByAttr("data-action", "translate")[0].hasClass("has-hover-sub"), true);
+
+			// Double-click
+			h.fireDoc("dblclick", { button: 0, clientX: 140, clientY: 220, target: textarea });
+			h.flushTimers();
+			assert.deepEqual(
+				pill.findByClass("sa-inapp-btn-group")[0].children.map((b) => b.attrs.get("data-action")),
+				["translate", "copy", "explain", "speak"],
+			);
+			assert.equal(pill.findByClass("sa-inapp-overflow")[0].children.length, 2);
+		} finally {
+			h.dispose();
+		}
 	});
 });

@@ -16,3 +16,4 @@ await esbuild.build({
 });
 await copyFile("manifest.json", `${outdir}/manifest.json`);
 await copyFile("styles.css", `${outdir}/styles.css`);
+await copyFile("floating-preload.cjs", `${outdir}/floating-preload.cjs`);

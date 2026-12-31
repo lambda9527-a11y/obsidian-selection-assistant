@@ -710,10 +710,17 @@ namespace SelectionHelper
         }
     }
 
+    internal enum PillDisplayMode
+    {
+        Standard = 0,
+        Contextless = 1,
+        SelectAllCompact = 2
+    }
+
     internal sealed class PillRestoreSnapshot
     {
         public bool WasVisible;
-        public bool Contextless;
+        public PillDisplayMode DisplayMode;
         public bool UserMoved;
         public bool Expanded;
         public string TokenId;
@@ -944,14 +951,14 @@ namespace SelectionHelper
         private bool _autoCloseAfterCopyFeedback;
         private int _copyFeedbackSeq;
         private int _copyFeedbackTimerSeq;
-        private bool _contextless;
+        private PillDisplayMode _displayMode = PillDisplayMode.Standard;
         private bool _expanded;
         private string _tokenId = "";
         private Rectangle _lastAnchor = Rectangle.Empty;
         private int _toolbarScale = 100;
         private int _appliedToolbarScale = -1;
         private int _appliedDpi = -1;
-        private bool _appliedContextless = false;
+        private PillDisplayMode _appliedDisplayMode = PillDisplayMode.Standard;
         private bool _appliedExpanded = false;
         private static readonly string[] DefaultButtonOrder = new string[] { "translate", "copy", "screenshot", "explain", "speak", "summary", "optimize_prompt", "screenshot_translate" };
         private static readonly HashSet<string> ValidButtonIds = new HashSet<string>(DefaultButtonOrder, StringComparer.Ordinal);
@@ -995,6 +1002,7 @@ namespace SelectionHelper
         public event Action CopyAutoClosed;
 
         public string ActiveTokenId { get { return _tokenId; } }
+        public PillDisplayMode DisplayMode { get { return _displayMode; } }
         public bool HasUserMoved { get { return _userMoved; } }
         public bool IsDragging { get { return _dragActive; } }
         public Color EffectiveTextColor { get { return _hasCustomTextColor ? _customTextColor : _palette.TextPrimary; } }
@@ -1225,9 +1233,25 @@ namespace SelectionHelper
                    string.Equals(actionId, "screenshot_translate", StringComparison.Ordinal);
         }
 
-        private string[] GetEffectiveButtonOrder(bool contextless)
+        private string[] GetEffectiveButtonOrder(PillDisplayMode mode)
         {
-            if (!contextless) return _buttonOrder;
+            if (mode == PillDisplayMode.Standard) return _buttonOrder;
+            if (mode == PillDisplayMode.SelectAllCompact)
+            {
+                List<string> compact = new List<string>(_buttonOrder.Length);
+                compact.Add("translate");
+                compact.Add("optimize_prompt");
+                for (int i = 0; i < _buttonOrder.Length; i++)
+                {
+                    string id = _buttonOrder[i];
+                    if (!string.Equals(id, "translate", StringComparison.Ordinal) &&
+                        !string.Equals(id, "optimize_prompt", StringComparison.Ordinal))
+                    {
+                        compact.Add(id);
+                    }
+                }
+                return compact.ToArray();
+            }
             List<string> list = new List<string>(2);
             for (int i = 0; i < _buttonOrder.Length; i++)
             {
@@ -1244,17 +1268,20 @@ namespace SelectionHelper
             return list.ToArray();
         }
 
-        private static int GetMaxCollapsedButtons(bool contextless)
+        private static int GetMaxCollapsedButtons(PillDisplayMode mode)
         {
-            return contextless ? 1 : MaxCollapsedButtons;
+            if (mode == PillDisplayMode.Contextless) return 1;
+            if (mode == PillDisplayMode.SelectAllCompact) return 2;
+            return MaxCollapsedButtons;
         }
 
         private bool TryGetEffectiveHoverSubAction(string hostId, out string subActionId)
         {
             subActionId = "";
+            if (_displayMode == PillDisplayMode.SelectAllCompact) return false;
             if (_hoverMap == null || string.IsNullOrEmpty(hostId)) return false;
             if (!_hoverMap.TryGetValue(hostId, out subActionId) || string.IsNullOrEmpty(subActionId)) return false;
-            if (_contextless && !IsContextlessAction(subActionId))
+            if (_displayMode == PillDisplayMode.Contextless && !IsContextlessAction(subActionId))
             {
                 subActionId = "";
                 return false;
@@ -1266,6 +1293,7 @@ namespace SelectionHelper
         {
             return Visible &&
                    !_expanded &&
+                   _displayMode != PillDisplayMode.SelectAllCompact &&
                    !_dragActive &&
                    _hoverEnabled &&
                    !(_copiedFeedback && _autoCloseAfterCopyFeedback);
@@ -1504,8 +1532,8 @@ namespace SelectionHelper
         private bool IsActionButtonShown(string id)
         {
             if (string.IsNullOrEmpty(id)) return false;
-            string[] activeOrder = GetEffectiveButtonOrder(_contextless);
-            int maxCollapsed = GetMaxCollapsedButtons(_contextless);
+            string[] activeOrder = GetEffectiveButtonOrder(_displayMode);
+            int maxCollapsed = GetMaxCollapsedButtons(_displayMode);
             bool hasOverflow = activeOrder.Length > maxCollapsed;
             int visibleCount = (!hasOverflow || _expanded) ? activeOrder.Length : maxCollapsed;
             for (int i = 0; i < visibleCount && i < activeOrder.Length; i++)
@@ -1519,7 +1547,7 @@ namespace SelectionHelper
         {
             hostId = "";
             hostBtn = null;
-            if (string.IsNullOrEmpty(targetActionId) || _hoverMap == null || _contextless) return false;
+            if (string.IsNullOrEmpty(targetActionId) || _hoverMap == null || _displayMode != PillDisplayMode.Standard) return false;
             int limit = Math.Min(MaxCollapsedButtons, _buttonOrder.Length);
             for (int i = 0; i < limit; i++)
             {
@@ -1539,7 +1567,7 @@ namespace SelectionHelper
 
         private void RefreshHoverIndicatorsAndTooltips()
         {
-            bool allowIndicators = _hoverEnabled && !_expanded;
+            bool allowIndicators = _hoverEnabled && !_expanded && _displayMode != PillDisplayMode.SelectAllCompact;
             Color indicatorColor = _palette != null ? _palette.AccentTop : EffectiveTextColor;
 
             foreach (KeyValuePair<string, PillButton> kv in _buttonsById)
@@ -1568,16 +1596,20 @@ namespace SelectionHelper
 
         public void SetExpanded(bool expanded)
         {
-            string[] activeOrder = GetEffectiveButtonOrder(_contextless);
-            int maxCollapsed = GetMaxCollapsedButtons(_contextless);
+            string[] activeOrder = GetEffectiveButtonOrder(_displayMode);
+            int maxCollapsed = GetMaxCollapsedButtons(_displayMode);
             bool next = activeOrder.Length > maxCollapsed && expanded;
+            if (!next && _speaking && Visible && _displayMode == PillDisplayMode.SelectAllCompact && !IsActionButtonShown("speak"))
+            {
+                next = true;
+            }
             if (_expanded == next) return;
             _expanded = next;
             CloseHoverPopup(true);
             UpdateExpandButtonVisual();
             RefreshScale();
             RefreshHoverIndicatorsAndTooltips();
-            if (!_expanded && _speaking && Visible && !_contextless && !IsActionButtonShown("speak") && _hoverEnabled)
+            if (!_expanded && _speaking && Visible && _displayMode == PillDisplayMode.Standard && !IsActionButtonShown("speak") && _hoverEnabled)
             {
                 string hostId;
                 PillButton hostBtn;
@@ -1592,8 +1624,8 @@ namespace SelectionHelper
 
         private void UpdateExpandButtonVisual()
         {
-            string[] activeOrder = GetEffectiveButtonOrder(_contextless);
-            int maxCollapsed = GetMaxCollapsedButtons(_contextless);
+            string[] activeOrder = GetEffectiveButtonOrder(_displayMode);
+            int maxCollapsed = GetMaxCollapsedButtons(_displayMode);
             int hiddenCount = Math.Max(0, activeOrder.Length - maxCollapsed);
             if (_expanded)
             {
@@ -1625,7 +1657,7 @@ namespace SelectionHelper
             _dragCandidate = false;
             _dragActive = false;
             _dragFromDedicatedGrip = false;
-            if (wasDragging && _hoverPinnedForSpeaking && _speaking && Visible && !_contextless && !_expanded && !IsActionButtonShown("speak") && _hoverEnabled)
+            if (wasDragging && _hoverPinnedForSpeaking && _speaking && Visible && _displayMode == PillDisplayMode.Standard && !_expanded && !IsActionButtonShown("speak") && _hoverEnabled)
             {
                 string hostId;
                 PillButton hostBtn;
@@ -1694,7 +1726,7 @@ namespace SelectionHelper
             if (_layoutInitialized &&
                 _appliedToolbarScale == nextToolbar &&
                 _appliedDpi == curDpi &&
-                _appliedContextless == _contextless &&
+                _appliedDisplayMode == _displayMode &&
                 _appliedExpanded == _expanded &&
                 _appliedFontBold == _fontBold &&
                 string.Equals(_appliedOrderKey, curOrderKey, StringComparison.Ordinal))
@@ -1705,7 +1737,7 @@ namespace SelectionHelper
             _toolbarScale = nextToolbar;
             _appliedToolbarScale = nextToolbar;
             _appliedDpi = curDpi;
-            _appliedContextless = _contextless;
+            _appliedDisplayMode = _displayMode;
             _appliedExpanded = _expanded;
             _appliedFontBold = _fontBold;
             _appliedOrderKey = curOrderKey;
@@ -1744,8 +1776,8 @@ namespace SelectionHelper
             _gripDiv.Bounds = new Rectangle(afterGripX, pad + sepInset, 1, sepH);
             int buttonsStartX = afterGripX + 1 + sepGap;
 
-            string[] activeOrder = GetEffectiveButtonOrder(_contextless);
-            int maxCollapsed = GetMaxCollapsedButtons(_contextless);
+            string[] activeOrder = GetEffectiveButtonOrder(_displayMode);
+            int maxCollapsed = GetMaxCollapsedButtons(_displayMode);
             bool hasOverflow = activeOrder.Length > maxCollapsed;
             int visibleCount = (!hasOverflow || _expanded) ? activeOrder.Length : maxCollapsed;
 
@@ -1888,7 +1920,7 @@ namespace SelectionHelper
 
         private void ReconcileSpeakingStopVisibility()
         {
-            if (!_speaking || !Visible || _contextless) return;
+            if (!_speaking || !Visible || _displayMode != PillDisplayMode.Standard) return;
             if (IsActionButtonShown("speak"))
             {
                 if (_hoverPinnedForSpeaking || (_hoverPopup.Visible && string.Equals(_hoverPopup.ActionId, "speak", StringComparison.Ordinal)))
@@ -1933,7 +1965,7 @@ namespace SelectionHelper
         {
             _hoverEnabled = enabled;
             _hoverMap = NormalizeHoverMap(hoverMap);
-            if (_speaking && Visible && !_contextless)
+            if (_speaking && Visible && _displayMode == PillDisplayMode.Standard)
             {
                 ReconcileSpeakingStopVisibility();
             }
@@ -2030,11 +2062,11 @@ namespace SelectionHelper
             _copyFeedbackTimer.Stop();
         }
 
-        private void ResetShowState(string tokenId, bool contextless, bool expanded, bool userMoved, Rectangle anchorRect)
+        private void ResetShowState(string tokenId, PillDisplayMode displayMode, bool expanded, bool userMoved, Rectangle anchorRect)
         {
             _tokenId = tokenId ?? "";
             _lastAnchor = anchorRect;
-            _contextless = contextless;
+            _displayMode = displayMode;
             _expanded = expanded;
             _userMoved = userMoved;
             _suppressNextClick = false;
@@ -2045,8 +2077,13 @@ namespace SelectionHelper
 
         public void ShowForOffer(string tokenId, Rectangle anchorRect)
         {
+            ShowForOffer(tokenId, anchorRect, PillDisplayMode.Standard);
+        }
+
+        public void ShowForOffer(string tokenId, Rectangle anchorRect, PillDisplayMode mode)
+        {
             _speaking = false;
-            ResetShowState(tokenId, false, false, false, anchorRect);
+            ResetShowState(tokenId, mode, false, false, anchorRect);
             _translateBtn.Enabled = true;
             _explainBtn.Enabled = true;
             _summaryBtn.Enabled = true;
@@ -2066,7 +2103,7 @@ namespace SelectionHelper
         public void ShowForContextless(Point cursorPt)
         {
             _speaking = false;
-            ResetShowState("contextless", true, false, false, new Rectangle(cursorPt.X, cursorPt.Y, 4, 4));
+            ResetShowState("contextless", PillDisplayMode.Contextless, false, false, new Rectangle(cursorPt.X, cursorPt.Y, 4, 4));
             _screenshotBtn.Enabled = true;
             _screenshotTranslateBtn.Enabled = true;
             ApplyScale(_toolbarScale, cursorPt);
@@ -2080,7 +2117,7 @@ namespace SelectionHelper
         {
             PillRestoreSnapshot snap = new PillRestoreSnapshot();
             snap.WasVisible = Visible && !_autoCloseAfterCopyFeedback;
-            snap.Contextless = _contextless;
+            snap.DisplayMode = _displayMode;
             snap.UserMoved = _userMoved;
             snap.Expanded = _expanded;
             snap.TokenId = _tokenId;
@@ -2092,10 +2129,10 @@ namespace SelectionHelper
         public void RestoreSnapshot(PillRestoreSnapshot snap)
         {
             if (snap == null || !snap.WasVisible) return;
-            string[] activeOrder = GetEffectiveButtonOrder(snap.Contextless);
-            int maxCollapsed = GetMaxCollapsedButtons(snap.Contextless);
+            string[] activeOrder = GetEffectiveButtonOrder(snap.DisplayMode);
+            int maxCollapsed = GetMaxCollapsedButtons(snap.DisplayMode);
             bool expanded = activeOrder.Length > maxCollapsed && snap.Expanded;
-            ResetShowState(snap.TokenId, snap.Contextless, expanded, snap.UserMoved, snap.AnchorRect);
+            ResetShowState(snap.TokenId, snap.DisplayMode, expanded, snap.UserMoved, snap.AnchorRect);
             ApplyScale(_toolbarScale, snap.Location);
             UpdateExpandButtonVisual();
             UpdateSpeakButtonVisual();
@@ -2119,7 +2156,7 @@ namespace SelectionHelper
                 {
                     shownOnHover = true;
                 }
-                else if (Visible && !_contextless && !_expanded)
+                else if (Visible && _displayMode == PillDisplayMode.Standard && !_expanded)
                 {
                     PillButton hostBtn;
                     if (!string.IsNullOrEmpty(_copyHoverHostId) && _buttonsById.TryGetValue(_copyHoverHostId, out hostBtn) && hostBtn.Visible)
@@ -2436,6 +2473,7 @@ namespace SelectionHelper
         private readonly Label _sourceLabel;
         private readonly PillButton _targetBtn;
         private readonly Label _statusLabel;
+        private readonly PillButton _pinFloatingBtn;
         private readonly PillButton _closeBtn;
         private readonly NonActivatingRichTextBox _outputBox;
         private readonly Panel _langPickerPanel;
@@ -2468,6 +2506,7 @@ namespace SelectionHelper
         private bool _allowEngineSwitch;
         private string _fallbackEngine = ""; // "local_ocr" | "vision_llm"
         private bool _isComplete;
+        private bool _isTruncated;
         private bool _statusIsError;
         private bool _showingErrorText;
         private string _errorAction = "none"; // "none" | "retry" | "open_settings" | "switch_engine"
@@ -2508,6 +2547,7 @@ namespace SelectionHelper
         public event Action<string> SpeakTranslationRequested;
         public event Action StopSpeakRequested;
         public event Action<string> CloseRequested;
+        public event Action<string, string, string, string, string, bool, bool> PinToFloatingRequested;
         public event Action<int> FontScaleChanged;
 
         public string ActiveTokenId { get { return _tokenId; } }
@@ -2553,6 +2593,23 @@ namespace SelectionHelper
             _statusLabel.TextAlign = ContentAlignment.MiddleRight;
             _statusLabel.Cursor = Cursors.SizeAll;
             _statusLabel.Text = "";
+
+            _pinFloatingBtn = new PillButton();
+            _pinFloatingBtn.Text = "📌";
+            _pinFloatingBtn.Visible = false;
+            _pinFloatingBtn.Click += delegate
+            {
+                string tok = _tokenId;
+                string src = _sourceText;
+                string trans = _latestTranslation;
+                string tgt = _targetCode;
+                string mode = _mode;
+                bool complete = _isComplete;
+                bool truncated = complete && _isTruncated;
+                ClearVolatileSourceAndHide();
+                Action<string, string, string, string, string, bool, bool> hnd = PinToFloatingRequested;
+                if (hnd != null) hnd(tok, src, trans, tgt, mode, complete, truncated);
+            };
 
             _closeBtn = new PillButton();
             _closeBtn.Text = "×";
@@ -2747,6 +2804,7 @@ namespace SelectionHelper
             Controls.Add(_sourceLabel);
             Controls.Add(_targetBtn);
             Controls.Add(_statusLabel);
+            Controls.Add(_pinFloatingBtn);
             Controls.Add(_closeBtn);
             Controls.Add(_headerSep);
             Controls.Add(_outputBox);
@@ -2906,11 +2964,15 @@ namespace SelectionHelper
                 ? (_targetBtn.Right + (int)Math.Round(6 * s))
                 : (_sourceLabel.Right + (int)Math.Round(6 * s));
             int closeX = w - pad - closeW;
+            int pinW = (int)Math.Round(26 * s);
+            int pinX = closeX - (int)Math.Round(3 * s) - pinW;
             _statusLabel.Font = newUi;
-            _statusLabel.Bounds = new Rectangle(statusX, hdrY, Math.Max(30, closeX - statusX - (int)Math.Round(6 * s)), ctrlH);
+            _pinFloatingBtn.Font = newUi;
+            _pinFloatingBtn.Bounds = new Rectangle(pinX, hdrY, pinW, ctrlH);
 
             _closeBtn.Font = newBold;
             _closeBtn.Bounds = new Rectangle(closeX, hdrY, closeW, ctrlH);
+            AdjustStatusLabelBounds(statusX, hdrY, ctrlH, s);
 
             _headerSep.Bounds = new Rectangle(1, headerH, w - 2, 1);
 
@@ -3054,6 +3116,7 @@ namespace SelectionHelper
             _statusLabel.ForeColor = _statusIsError ? _palette.DangerBg : _palette.TextMuted;
             _statusLabel.BackColor = Color.Transparent;
             _targetBtn.StyleColors(_palette.HoverBg, _palette.Border, _palette.TextPrimary, false);
+            _pinFloatingBtn.StyleColors(Color.Transparent, _palette.HoverBg, _palette.TextMuted, false);
             _closeBtn.StyleColors(Color.Transparent, _palette.HoverBg, _palette.TextMuted, false);
             _headerSep.BackColor = _palette.Divider;
             _footerSep.BackColor = _palette.Divider;
@@ -3554,6 +3617,7 @@ namespace SelectionHelper
             _latestTranslation = "";
             _canReplace = false;
             _isComplete = false;
+            _isTruncated = false;
             _showingErrorText = false;
             _retryWatchdogTimer.Stop();
             _retryPending = false;
@@ -3594,6 +3658,7 @@ namespace SelectionHelper
             _errorActionBtn.Visible = false;
             _errorActionBtn.Enabled = false;
             _errorActionBtn.ResetHoverVisual();
+            UpdatePinFloatingButton();
 
             Point anchorCenter = keepDraggedPos
                 ? HelperUtils.RectCenter(Bounds)
@@ -3641,6 +3706,7 @@ namespace SelectionHelper
             _latestTranslation = "";
             _canReplace = canReplace;
             _isComplete = false;
+            _isTruncated = false;
             _showingErrorText = false;
             _retryWatchdogTimer.Stop();
             _retryPending = false;
@@ -3711,6 +3777,7 @@ namespace SelectionHelper
             _errorActionBtn.Visible = false;
             _errorActionBtn.Enabled = false;
             _errorActionBtn.ResetHoverVisual();
+            UpdatePinFloatingButton();
 
             Point anchorCenter = keepDraggedPos
                 ? HelperUtils.RectCenter(Bounds)
@@ -3737,6 +3804,7 @@ namespace SelectionHelper
             if (string.IsNullOrEmpty(delta)) return;
             _showingErrorText = false;
             _latestTranslation += delta;
+            UpdatePinFloatingButton();
             _statusIsError = false;
             _statusLabel.ForeColor = _palette.TextMuted;
             _statusLabel.Text = RunningStatusText();
@@ -3782,6 +3850,8 @@ namespace SelectionHelper
             _errorActionBtn.Visible = false;
             _errorActionBtn.Enabled = false;
             _errorActionBtn.ResetHoverVisual();
+            _pinFloatingBtn.Visible = false;
+            _pinFloatingBtn.ResetHoverVisual();
             _mdRenderTimer.Stop();
             _mdRenderPending = false;
             _hasRenderedStreamChunk = true;
@@ -3789,6 +3859,8 @@ namespace SelectionHelper
             _showingErrorText = false;
             _latestTranslation = fullText ?? _latestTranslation;
             _isComplete = true;
+            _isTruncated = truncated;
+            UpdatePinFloatingButton();
             RenderMarkdownToOutputBox(_latestTranslation, false, true);
             _statusIsError = truncated;
             _statusLabel.ForeColor = truncated ? _palette.DangerBg : _palette.TextMuted;
@@ -3893,6 +3965,7 @@ namespace SelectionHelper
             _mdRenderTimer.Stop();
             _mdRenderPending = false;
             _isComplete = false;
+            _isTruncated = false;
             _showingErrorText = true;
             _langPickerPanel.Visible = false;
             if (disableTargetPicker) _targetBtn.Enabled = false;
@@ -3986,13 +4059,15 @@ namespace SelectionHelper
             _statusLabel.Text = isExpired
                 ? "替换失败: 选区已超过120秒有效期，请复制译文"
                 : ("替换失败: " + (reason ?? "窗口焦点已变化"));
-            _replaceBtn.Enabled = !isExpired && _canReplace && _isComplete && !string.IsNullOrWhiteSpace(_latestTranslation);
+            _replaceBtn.Enabled = !isExpired && _canReplace && _isComplete && !_isTruncated && !string.IsNullOrWhiteSpace(_latestTranslation);
         }
 
         public void ClearVolatileSourceAndHide()
         {
             _retryWatchdogTimer.Stop();
             _retryPending = false;
+            _isComplete = false;
+            _isTruncated = false;
             _errorAction = "none";
             _errorSettingsTab = "translation";
             _fallbackEngine = "";
@@ -4003,6 +4078,8 @@ namespace SelectionHelper
             _errorActionBtn.Visible = false;
             _errorActionBtn.Enabled = false;
             _errorActionBtn.ResetHoverVisual();
+            _pinFloatingBtn.Visible = false;
+            _pinFloatingBtn.ResetHoverVisual();
             _switchEngineBtn.Visible = false;
             _switchEngineBtn.Enabled = false;
             _switchEngineBtn.ResetHoverVisual();
@@ -4020,6 +4097,33 @@ namespace SelectionHelper
             _ttsLoading = false;
             _ttsLoadingTimer.Stop();
             if (Visible) Hide();
+        }
+
+        private void UpdatePinFloatingButton()
+        {
+            bool hide = string.Equals(_tokenId, "preview", StringComparison.Ordinal) ||
+                        (_isScreenshot && string.IsNullOrEmpty(_sourceText) && string.IsNullOrEmpty(_latestTranslation));
+            bool nextVisible = !hide;
+            if (_pinFloatingBtn.Visible != nextVisible)
+            {
+                _pinFloatingBtn.Visible = nextVisible;
+                if (!nextVisible)
+                {
+                    _pinFloatingBtn.ResetHoverVisual();
+                }
+                float dpiScale = _appliedDpiScale > 0f ? _appliedDpiScale : GetDpiScale();
+                float s = dpiScale * (_toolbarScale / 100f);
+                int statusX = _targetBtn.Visible
+                    ? (_targetBtn.Right + (int)Math.Round(6 * s))
+                    : (_sourceLabel.Right + (int)Math.Round(6 * s));
+                AdjustStatusLabelBounds(statusX, _closeBtn.Top, _closeBtn.Height, s);
+            }
+        }
+
+        private void AdjustStatusLabelBounds(int statusX, int hdrY, int ctrlH, float s)
+        {
+            int rightLimit = _pinFloatingBtn.Visible ? _pinFloatingBtn.Left : _closeBtn.Left;
+            _statusLabel.Bounds = new Rectangle(statusX, hdrY, Math.Max(30, rightLimit - statusX - (int)Math.Round(6 * s)), ctrlH);
         }
 
         public void SetTtsState(string state, string target, string errorMessage)

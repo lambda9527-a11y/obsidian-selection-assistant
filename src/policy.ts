@@ -18,6 +18,8 @@ import { ConfigError, DEFAULT_CUSTOM_SECRET, DEFAULT_OPENAI_ENDPOINT, DEFAULT_OP
 import { DEFAULT_EAST_SKIN_ID, DEFAULT_WEST_SKIN_ID } from "./skins.ts";
 import { DEFAULT_TRANSLATION_CUSTOM_PROMPT } from "./translation-skills.ts";
 
+export const DEFAULT_BYPASS_PROCESSES: string[] = ["blender"];
+
 export const DEFAULT_BLACKLIST: string[] = [
 	"1password",
 	"keepass",
@@ -95,7 +97,7 @@ export const DEFAULT_TOOLBAR_HOVER_MAP: Readonly<ToolbarHoverMap> = {
 	screenshot: "screenshot_translate",
 };
 const TOOLBAR_BUTTON_SET = new Set<string>(DEFAULT_TOOLBAR_ORDER);
-const VALID_TRIGGERS = new Set<TriggerKind>(["drag", "dblclick", "hotkey", "alt_right_click"]);
+const VALID_TRIGGERS = new Set<TriggerKind>(["drag", "dblclick", "select_all", "hotkey", "alt_right_click"]);
 
 export function normalizeToolbarOrder(value: unknown): ToolbarButtonId[] {
 	const out: ToolbarButtonId[] = [];
@@ -248,6 +250,7 @@ export const DEFAULT_SETTINGS: SelectionAssistantSettings = {
 	enabled: true,
 	dragEnabled: true,
 	dblClickEnabled: true,
+	selectAllToolbarEnabled: true,
 	compatFallbackEnabled: true,
 	apiFormat: "openai",
 	endpoint: DEFAULT_OPENAI_ENDPOINT,
@@ -299,6 +302,30 @@ export const DEFAULT_SETTINGS: SelectionAssistantSettings = {
 	screenshotTranslateSaveImage: false,
 	altRightClickToolbarEnabled: true,
 	blacklist: [...DEFAULT_BLACKLIST],
+	globalHotkey: "Alt+A",
+	globalHotkeyEnabled: true,
+	enableGlobalHotkeyInThisVault: true,
+	fallbackElectronGlobalShortcut: false,
+	bypassProcesses: [...DEFAULT_BYPASS_PROCESSES],
+	windowAllocationPolicy: "smart-multi",
+	maxConcurrentWindows: 8,
+	defaultPinned: false,
+	defaultBilingual: false,
+	defaultFontScalePct: 100,
+	translationTextScalePct: 100,
+	floatingCardWidth: 548,
+	floatingCardHeight: 500,
+	floatingCardCustomSize: false,
+	floatingCardX: 0,
+	floatingCardY: 0,
+	floatingCardHasSavedPosition: false,
+	floatingThemeMode: "system",
+	autoTranslateClipboardOnOpen: true,
+	skipUrlAndCodeTranslation: true,
+	secretGuardEnabled: true,
+	saveFolder: "inbox",
+	migratedFromFloatingCompanion: false,
+	pendingLegacyMigrationUnsetKeys: null,
 };
 
 export function normalizeProcessName(raw: string): string {
